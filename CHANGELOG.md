@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Replaced tkcalendar with native Tkinter date inputs and a monthly activity calendar, retaining ISO dates, optional blank values, Spanish/English navigation, and date-selection updates. Removed the GPL dependency and corrected its historical license attribution.
+
 ## [0.2.2] - 2026-08-24
 
 ### Changed
