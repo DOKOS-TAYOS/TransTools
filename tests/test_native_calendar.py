@@ -49,7 +49,7 @@ def test_native_calendar_and_date_entry() -> None:
             root, selected=leap_day, activity={leap_day: "test"}, on_select=selected.append
         )
         view.pack()
-        assert view.selection_get() == leap_day
+        assert view.get_selected_date() == leap_day
         view.select(date(2024, 3, 1))
         assert selected == [date(2024, 3, 1)]
 

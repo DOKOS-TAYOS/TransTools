@@ -84,7 +84,7 @@ class CalendarView(ttk.Frame):
             self._status.pack(fill="x", pady=(4, 0))
         self._render()
 
-    def selection_get(self) -> date:
+    def get_selected_date(self) -> date:
         """Return the selected day, independently of the visible month."""
         return self._selected
 

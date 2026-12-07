@@ -452,7 +452,7 @@ def _build_calendar_tab(parent, app_service) -> None:
         activity[parsed] = ", ".join(activity_label.get(kind) or kind for kind in sorted(kinds))
     cal = CalendarView(left, activity=activity, on_select=_render_day)
     cal.pack(fill="x")
-    _render_day(cal.selection_get())
+    _render_day(cal.get_selected_date())
 
     _build_export_controls(left, app_service)
 
