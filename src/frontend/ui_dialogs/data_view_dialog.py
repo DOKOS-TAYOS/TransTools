@@ -20,7 +20,7 @@ from config import UI_STYLE
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from core.exporters import export_to_csv, export_to_excel, export_to_pdf, export_to_png
-from frontend.date_widgets import DateEntryAdapter, create_date_entry, get_calendar_locale
+from frontend.date_widgets import CalendarView, DateEntryAdapter, create_date_entry
 from frontend.input_widgets import create_combobox
 from frontend.window_utils import (
     TreeColumnSpec,
@@ -436,62 +436,23 @@ def _build_calendar_tab(parent, app_service) -> None:
                 )
         details.insert("", "end", values=(t("data.habit_entries"), len(summary["habits"])))
 
-    try:
-        from tkcalendar import Calendar
-
-        cal = Calendar(
-            left,
-            selectmode="day",
-            date_pattern="yyyy-mm-dd",
-            locale=get_calendar_locale(),
-            font=(UI_STYLE["font_family"], UI_STYLE["font_size"]),
-            headersfont=(UI_STYLE["font_family"], UI_STYLE["font_size"]),
-        )
-        cal.pack(fill="x")
-
-        activity_label = {
-            "voice": t("data.activity_voice"),
-            "medication": t("data.activity_medication"),
-            "visit": t("data.activity_visit"),
-            "event": t("data.activity_event"),
-            "habit": t("data.activity_habit"),
-        }
-        tags = app_service.build_calendar_dates_with_activity()
-        for day_key, kinds in tags.items():
-            try:
-                parsed = datetime.strptime(day_key, "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            tag_name = "activity"
-            labels = [activity_label.get(kind) or kind for kind in sorted(kinds)]
-            cal.calevent_create(parsed, ", ".join(labels), tag_name)
-            cal.tag_config(
-                tag_name,
-                background=str(UI_STYLE["calendar_activity_bg"]),
-                foreground=str(UI_STYLE["calendar_activity_fg"]),
-            )
-
-        def _on_pick(_event=None) -> None:
-            selected_day = cal.selection_get()
-            if selected_day is not None:
-                _render_day(selected_day)
-
-        cal.bind("<<CalendarSelected>>", _on_pick)
-        initial_day = cal.selection_get()
-        if initial_day is not None:
-            _render_day(initial_day)
-    except Exception:
-        # Fallback without tkcalendar month view.
-        ttk.Label(left, text=t("data.calendar_fallback")).pack(anchor="w")
-        entry = create_date_entry(left, width=14)
-        entry.set_date(date.today())
-        entry.grid(pady=4)
-        ttk.Button(
-            left,
-            text=t("data.load_day"),
-            command=lambda: _render_day(entry.get_date()),
-        ).grid(pady=4)
-        _render_day(date.today())
+    activity_label = {
+        "voice": t("data.activity_voice"),
+        "medication": t("data.activity_medication"),
+        "visit": t("data.activity_visit"),
+        "event": t("data.activity_event"),
+        "habit": t("data.activity_habit"),
+    }
+    activity: dict[date, str] = {}
+    for day_key, kinds in app_service.build_calendar_dates_with_activity().items():
+        try:
+            parsed = datetime.strptime(day_key, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        activity[parsed] = ", ".join(activity_label.get(kind) or kind for kind in sorted(kinds))
+    cal = CalendarView(left, activity=activity, on_select=_render_day)
+    cal.pack(fill="x")
+    _render_day(cal.get_selected_date())
 
     _build_export_controls(left, app_service)
 
