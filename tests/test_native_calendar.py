@@ -8,8 +8,8 @@ from datetime import date
 from tkinter import TclError, Tk
 
 import pytest
-
 from conftest import ROOT
+
 from frontend.date_widgets import CalendarView, NativeDateEntry, calendar_weeks, shift_month
 
 
