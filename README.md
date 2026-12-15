@@ -185,66 +185,55 @@ Si vienes de una version antigua que guardaba en `output/` dentro del proyecto, 
 
 ## Instalacion y arranque
 
-### Requisitos
+Version final **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores.
 
-- Python 3.12 o superior
-- Windows 10/11 o una distribucion Linux con Tk disponible
-
-### Opcion recomendada: scripts del repo
-
-#### Windows
-
-```bat
-setup.bat
-bin\run.bat
-```
-
-Notas:
-
-- `setup.bat` crea o reutiliza `.venv`, instala dependencias y prepara `.env` sin depender de activar el entorno en la terminal.
-- En Windows tambien intenta crear un acceso directo en el escritorio.
-- `bin\run.bat --check` valida la instalacion sin abrir la app.
-- Si quieres un flujo de clonado + preparacion en un solo paso, tambien existe `install.bat`.
-
-#### Linux
-
-```bash
-chmod +x setup.sh bin/run.sh
-./setup.sh
-./bin/run.sh
-```
-
-Tambien existe `install.sh` para un flujo de clonado + preparacion.
-Si solo quieres validar el entorno antes de abrir la app, usa `./bin/run.sh --check`.
-
-### Opcion manual
-
-#### Windows (PowerShell)
+### Windows PowerShell
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
-python src\main.py
+git clone https://github.com/DOKOS-TAYOS/TransTools.git
+Set-Location TransTools
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\setup.bat --skip-shortcut
+.\bin\run.bat --check
 ```
 
-#### Linux
+Para abrir la aplicacion usa `.\bin\run.bat`. El argumento `--console` permite ver la salida de diagnostico.
+
+### Linux Bash
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-cp .env.example .env
-python src/main.py
+git clone https://github.com/DOKOS-TAYOS/TransTools.git
+cd TransTools
+if [ ! -e .env ]; then cp .env.example .env; fi
+bash setup.sh
+bash bin/run.sh --check
 ```
 
-TransTools esta pensado para ejecutarse siempre dentro de `.venv`.
+Para abrir la aplicacion usa `bash bin/run.sh`. El chequeo confirma la presencia del entorno y del punto de entrada, sin abrir la interfaz. Cierra la ventana para terminar.
+
+### Primera sesion ficticia y aislada
+
+Usa un clon nuevo sin una carpeta `output` heredada. Antes de abrir la app, elige una carpeta nueva y vacia para la prueba. En `.env` cambia `FILE_OUTPUT_DIR` por su ruta absoluta. Desactiva `SAVE_AUDIO` y no uses la grabacion de voz. Usa un nombre ficticio y datos de prueba en el onboarding.
+
+Comprueba la ruta efectiva desde la raiz del proyecto con el entorno instalado.
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'src'); from config.paths import get_output_dir; print(get_output_dir())"
+.\bin\run.bat --check
+.\bin\run.bat
+```
+
+```bash
+.venv/bin/python -c "import sys; sys.path.insert(0, 'src'); from config.paths import get_output_dir; print(get_output_dir())"
+bash bin/run.sh --check
+bash bin/run.sh
+```
+
+La ruta impresa debe ser la carpeta de prueba elegida. Tras guardar un registro ficticio, comprueba que los archivos se crean alli. La app puede copiar archivos antiguos desde `output` del proyecto al inicializar el repositorio de datos, sin reemplazar destinos existentes. Si hay archivos heredados, detente y usa un clon limpio. Los registros de migracion indican origen, destino y cantidades copiadas u omitidas.
+
+El cargador de `.env` usa prioridad sobre las variables del proceso. Por eso se configura la ruta en el archivo antes de arrancar. No abras perfiles ni claves reales para esta prueba.
 
 ### Comprobaciones de desarrollo
-
 Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`.
 
 #### Windows (PowerShell)
