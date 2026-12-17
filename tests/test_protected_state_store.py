@@ -27,6 +27,10 @@ from core.legacy_profile_migration import (
 )
 from core.privacy import VoicePrivacyService
 from core.protected_audio_recovery import inspect_orphan_recordings, recover_orphan_recordings
+from core.protected_legacy_audio_mapping import (
+    apply_legacy_audio_mapping,
+    inspect_legacy_audio_mapping,
+)
 from core.protected_profile_backup import (
     export_completed_stage,
     restore_to_new_stage,
@@ -1006,3 +1010,171 @@ def test_orphan_adoption_rechecks_inventory_under_commit_lock(
         recover_orphan_recordings(store, plan, confirmed=True)
     assert store.path.read_bytes() == original
     assert len(inspect_orphan_recordings(store).recovered) == 2
+
+
+def _mapping_source(path: Path) -> dict[str, bytes]:
+    files = _legacy_source(path)
+    wav = _synthetic_wav()
+    history = json.loads(files["patient_history.json"])
+    original = history["records"]["voice"][0]
+    audio = path.resolve() / "audio"
+    original["audio_saved_path"] = str(audio / "synthetic.wav")
+    history["records"]["voice"].extend([
+        {"audio_saved_path": str(audio / "synthetic.wav"), "id": "second"},
+        {"audio_saved_path": "synthetic.wav", "id": "relative"},
+        {"audio_saved_path": str(path.parent / "outside" / "synthetic.wav"), "id": "external"},
+        {"audio_saved_path": str(audio / "missing.wav"), "id": "missing"},
+        {"audio_saved_path": str(audio / ".." / "audio" / "synthetic.wav"), "id": "traversal"},
+        {"audio_saved_path": AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav", "id": "logical"},
+        {"audio_saved_path": None, "id": "no-audio"},
+        {"audio_saved_path": str(audio / "bad.wav"), "id": "invalid-wav"},
+    ])
+    files["patient_history.json"] = json.dumps(history).encode("utf-8")
+    files["audio/synthetic.wav"] = wav
+    files["audio/bad.wav"] = b"invalid synthetic wav"
+    for name in ("patient_history.json", "audio/synthetic.wav", "audio/bad.wav"):
+        (path / name).write_bytes(files[name])
+    return files
+
+
+def test_verified_legacy_audio_mapping_preserves_source_and_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _mapping_source(source)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "synthetic.wav").write_bytes(_synthetic_wav())
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    before = store.path.read_bytes()
+    audio_before = {p.name: p.read_bytes() for p in stage.rglob("*.ttaudio")}
+    outside = tmp_path / "outside" / "synthetic.wav"
+    original_open = Path.open
+    original_stat = Path.stat
+
+    def checked_open(path, *args, **kwargs):
+        assert path != outside
+        return original_open(path, *args, **kwargs)
+
+    def checked_stat(path, *args, **kwargs):
+        assert path != outside
+        return original_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", checked_open)
+        patch.setattr(Path, "stat", checked_stat)
+        plan = inspect_legacy_audio_mapping(store, source)
+    assert plan.profile_id == initial.profile_id
+    assert [item.row_index for item in plan.mappings] == [0, 1]
+    assert plan.unresolved_count == 5
+    assert store.path.read_bytes() == before
+    assert str(source) not in repr(plan)
+    with pytest.raises(DataStoreError):
+        apply_legacy_audio_mapping(store, source, plan, confirmed=False)
+    assert store.path.read_bytes() == before
+    refs = apply_legacy_audio_mapping(store, source, plan, confirmed=True)
+    reference = AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+    assert refs == (reference, reference)
+    assert audio_before == {p.name: p.read_bytes() for p in stage.rglob("*.ttaudio")}
+    after = snapshot_completed_stage(store)
+    history = json.loads(expected["patient_history.json"])
+    for index in (0, 1):
+        history["records"]["voice"][index]["audio_saved_path"] = reference
+    assert json.loads(after["patient_history.json"]) == history
+    for name, data in expected.items():
+        if name != "patient_history.json":
+            assert after[name] == data
+    reopened = ProtectedApplicationRepository(store)
+    assert reopened.read_recording(reference) == _synthetic_wav()
+    assert inspect_legacy_audio_mapping(store, source).mappings == ()
+    with pytest.raises(DataStoreError):
+        apply_legacy_audio_mapping(store, source, plan, confirmed=True)
+    assert not list(stage.rglob("*.wav"))
+    _assert_source(source, expected)
+    backup = tmp_path / "mapped.ttbackup"
+    export_completed_stage(store, backup, "synthetic-test-password")
+    restored_path = tmp_path / "restored"
+    restored_protector = TestOnlyProtector()
+    restore_to_new_stage(backup, restored_path, "synthetic-test-password", restored_protector)
+    restored = ProtectedStateStore(restored_path / "profile.ttstate", restored_protector)
+    assert snapshot_completed_stage(restored) == after
+    assert ProtectedApplicationRepository(restored).read_recording(reference) == _synthetic_wav()
+
+
+@pytest.mark.parametrize(
+    "change", ["source-audio", "source-history", "state", "inventory", "damaged"]
+)
+def test_mapping_refuses_stale_inputs(tmp_path: Path, change: str) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _mapping_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    plan = inspect_legacy_audio_mapping(store, source)
+    if change == "source-audio":
+        different = bytearray(expected["audio/synthetic.wav"])
+        different[-1] ^= 1
+        (source / "audio/synthetic.wav").write_bytes(different)
+    elif change == "source-history":
+        changed = json.loads(expected["patient_history.json"])
+        for row in changed["records"]["voice"][:2]:
+            row["audio_saved_path"] = None
+        (source / "patient_history.json").write_text(json.dumps(changed), encoding="utf-8")
+    elif change == "state":
+        store.save(initial.state, expected_revision=initial.revision)
+    elif change == "inventory":
+        store.write_audio(uuid4(), _synthetic_wav(), expected_revision=initial.revision)
+    else:
+        folder = stage / "profile.ttstate.audio"
+        filename = initial.state["audio"]["audio/synthetic.wav"]["id"] + ".ttaudio"
+        (folder / filename).write_bytes(b"damaged")
+    before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+    with pytest.raises(DataStoreError):
+        apply_legacy_audio_mapping(store, source, plan, confirmed=True)
+    assert before == {
+        p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()
+    }
+
+
+def test_mapping_refuses_unrelated_or_unsafe_source(tmp_path: Path) -> None:
+    source, other, stage = tmp_path / "source", tmp_path / "other", tmp_path / "stage"
+    expected = _mapping_source(source)
+    other_expected = _mapping_source(other)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    before = store.path.read_bytes()
+    for path in (other, stage, tmp_path / "missing"):
+        with pytest.raises(DataStoreError):
+            inspect_legacy_audio_mapping(store, path)
+        assert store.path.read_bytes() == before
+    _assert_source(source, expected)
+    _assert_source(other, other_expected)
+
+
+def test_mapping_rechecks_inventory_under_commit_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _mapping_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    plan = inspect_legacy_audio_mapping(store, source)
+    original_save = ProtectedStateStore.save_with_verified_audio_inventory
+
+    def introduce_new_object(self, state, *, expected_revision, expected_inventory):
+        self.write_audio(uuid4(), _synthetic_wav(), expected_revision=expected_revision)
+        return original_save(
+            self, state, expected_revision=expected_revision, expected_inventory=expected_inventory
+        )
+
+    monkeypatch.setattr(
+        ProtectedStateStore, "save_with_verified_audio_inventory", introduce_new_object
+    )
+    before = store.path.read_bytes()
+    with pytest.raises(DataStoreError):
+        apply_legacy_audio_mapping(store, source, plan, confirmed=True)
+    assert store.path.read_bytes() == before
+    _assert_source(source, expected)
