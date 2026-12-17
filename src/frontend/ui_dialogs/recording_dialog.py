@@ -39,8 +39,7 @@ def _save_audio(audio_data, sample_rate: int, enabled: bool) -> str:
     try:
         import soundfile as sf
     except ImportError:
-        logger.warning("soundfile not installed, skipping audio save")
-        return ""
+        raise DataStoreError(t("recording.audio_writer_unavailable")) from None
     out_dir = get_audio_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -55,6 +54,46 @@ def _collect_record_form_state(
 ) -> tuple[date, bool]:
     """Collect the recording form state from the visible controls."""
     return today or date.today(), should_save_audio
+
+
+def _confirm_recording(parent: Toplevel, *, save_history: bool, save_audio: bool) -> bool:
+    """Ask before activating the microphone with the selected retention choices."""
+    if not (save_history or save_audio):
+        return False
+    return messagebox.askyesno(
+        t("recording.confirm_title"),
+        t(
+            "recording.confirm_body",
+            history=t("recording.choice_yes" if save_history else "recording.choice_no"),
+            audio=t("recording.choice_yes" if save_audio else "recording.choice_no"),
+        ),
+        parent=parent,
+        default="no",
+    )
+
+
+def _process_recorded_audio(
+    app_service,
+    audio,
+    sample_rate: int,
+    target_date: date,
+    *,
+    save_history: bool,
+    save_audio: bool,
+) -> str:
+    """Analyze and persist only the information selected before recording."""
+    if not (save_history or save_audio):
+        return ""
+    result: VoiceAnalysisResult | None = analyze_audio(audio, sample_rate) if save_history else None
+    audio_path = _save_audio(audio, sample_rate, enabled=True) if save_audio else ""
+    if result is not None:
+        app_service.add_voice_record(
+            target_date=target_date,
+            analysis=result,
+            mood_self=None,
+            audio_saved_path=audio_path or None,
+        )
+    return audio_path
 
 
 def show_recording_dialog(parent, app_service=None) -> None:
@@ -72,6 +111,7 @@ def show_recording_dialog(parent, app_service=None) -> None:
     app_service = app_service or get_app_service()
     save_audio_default = bool(get_env_from_schema("SAVE_AUDIO"))
     save_audio_var = BooleanVar(value=save_audio_default)
+    save_history_var = BooleanVar(value=False)
     current_day_iso = date.today().isoformat()
 
     main_frame = ttk.Frame(dlg, padding=UI_STYLE["padding"])
@@ -85,33 +125,44 @@ def show_recording_dialog(parent, app_service=None) -> None:
 
     ttk.Checkbutton(
         ready_frame,
+        text=t("recording.save_history_now"),
+        variable=save_history_var,
+    ).grid(column=0, row=1, columnspan=2, sticky="w", pady=4)
+    ttk.Checkbutton(
+        ready_frame,
         text=t("recording.save_audio_now"),
         variable=save_audio_var,
-    ).grid(column=0, row=1, columnspan=2, sticky="w", pady=4)
+    ).grid(column=0, row=2, columnspan=2, sticky="w", pady=4)
 
     ttk.Label(
         ready_frame,
         text=t("recording.for_today", date=current_day_iso),
         wraplength=560,
         justify="left",
-    ).grid(column=0, row=2, columnspan=2, sticky="w", pady=(2, 0))
+    ).grid(column=0, row=3, columnspan=2, sticky="w", pady=(2, 0))
     ttk.Label(
         ready_frame,
         text=t("recording.self_mood_separate_hint"),
         wraplength=560,
         justify="left",
-    ).grid(column=0, row=3, columnspan=2, sticky="w", pady=(2, 4))
+    ).grid(column=0, row=4, columnspan=2, sticky="w", pady=(2, 4))
+    ttk.Label(
+        ready_frame,
+        text=t("recording.privacy_hint"),
+        wraplength=560,
+        justify="left",
+    ).grid(column=0, row=5, columnspan=2, sticky="w", pady=(2, 4))
 
     record_btn = ttk.Button(
         ready_frame,
         text=t("recording.record"),
         width=UI_STYLE["button_width"],
     )
-    record_btn.grid(column=0, row=4, padx=4, pady=8)
+    record_btn.grid(column=0, row=6, padx=4, pady=8)
     close_btn = ttk.Button(
         ready_frame, text=t("menu.close"), command=dlg.destroy, width=UI_STYLE["button_width"]
     )
-    close_btn.grid(column=1, row=4, padx=4, pady=8)
+    close_btn.grid(column=1, row=6, padx=4, pady=8)
 
     # --- Recording view: only "Grabando" + symbol ---
     recording_frame = ttk.Frame(main_frame)
@@ -177,7 +228,10 @@ def show_recording_dialog(parent, app_service=None) -> None:
         if elapsed < total_sec and recording_timer_active["value"]:
             dlg.after(1000, _update_recording_timer, start_time, total_sec)
 
-    def _show_completed(audio_path: str | None = None) -> None:
+    def _show_completed(audio_path: str | None = None, *, history_saved: bool) -> None:
+        completed_label.configure(
+            text=t("recording.history_saved" if history_saved else "recording.history_not_saved")
+        )
         ready_frame.pack_forget()
         recording_frame.pack_forget()
         if audio_path:
@@ -203,7 +257,7 @@ def show_recording_dialog(parent, app_service=None) -> None:
         _set_busy(False)
 
         if kind == "ok":
-            _show_completed(audio_path=audio_path)
+            _show_completed(audio_path=audio_path, history_saved=bool(payload))
             return
 
         recording_timer_active["value"] = False
@@ -228,6 +282,7 @@ def show_recording_dialog(parent, app_service=None) -> None:
     def _run_record_worker(
         target_date: date,
         should_save_audio: bool,
+        should_save_history: bool,
     ) -> None:
         try:
             audio, sr = record_audio()
@@ -235,19 +290,21 @@ def show_recording_dialog(parent, app_service=None) -> None:
 
                 def _to_analyzing() -> None:
                     recording_timer_active["value"] = False
-                    _show_recording(t("recording.analyzing"))
+                    _show_recording(
+                        t("recording.analyzing" if should_save_history else "recording.saving")
+                    )
 
                 dlg.after(0, _to_analyzing)
-            result: VoiceAnalysisResult = analyze_audio(audio, sr)
-            audio_path = _save_audio(audio, sr, enabled=should_save_audio)
-            app_service.add_voice_record(
-                target_date=target_date,
-                analysis=result,
-                mood_self=None,
-                audio_saved_path=audio_path or None,
+            audio_path = _process_recorded_audio(
+                app_service,
+                audio,
+                sr,
+                target_date,
+                save_history=should_save_history,
+                save_audio=should_save_audio,
             )
             if dlg.winfo_exists():
-                dlg.after(0, lambda p=audio_path: _finish_record("ok", None, p))
+                dlg.after(0, lambda p=audio_path: _finish_record("ok", should_save_history, p))
         except RecordingError as exc:
             if dlg.winfo_exists():
                 dlg.after(0, lambda err=exc: _finish_record("recording", err))
@@ -264,6 +321,17 @@ def show_recording_dialog(parent, app_service=None) -> None:
     def do_record() -> None:
         if is_busy["value"]:
             return
+        target_date, should_save_audio = _collect_record_form_state(
+            should_save_audio=bool(save_audio_var.get())
+        )
+        should_save_history = bool(save_history_var.get())
+        if not (should_save_history or should_save_audio):
+            status_var.set(t("recording.choose_retention"))
+            return
+        if not _confirm_recording(
+            dlg, save_history=should_save_history, save_audio=should_save_audio
+        ):
+            return
         recording_timer_active["value"] = True
         total_sec = int(get_env_from_schema("RECORD_DURATION_SEC"))
         start_time = time.time()
@@ -274,12 +342,9 @@ def show_recording_dialog(parent, app_service=None) -> None:
 
         dlg.after(0, _update_recording_timer, start_time, total_sec)
 
-        target_date, should_save_audio = _collect_record_form_state(
-            should_save_audio=bool(save_audio_var.get())
-        )
         worker = Thread(
             target=_run_record_worker,
-            args=(target_date, should_save_audio),
+            args=(target_date, should_save_audio, should_save_history),
             daemon=True,
         )
         worker.start()

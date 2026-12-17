@@ -65,6 +65,10 @@ def show_onboarding_dialog(parent, app_service=None) -> bool:
         justify="left",
     )
     welcome_body_label.pack(anchor="w", fill="x")
+    privacy_label = ttk.Label(
+        s1, text=t("onboarding.privacy_hint"), wraplength=680, justify="left"
+    )
+    privacy_label.pack(anchor="w", fill="x", pady=(8, 0))
     ttk.Label(s1, text=t("onboarding.help_title")).pack(anchor="w", pady=(12, 6))
     help_body_label = ttk.Label(
         s1,
@@ -254,8 +258,10 @@ def show_onboarding_dialog(parent, app_service=None) -> bool:
                 next_medication_date=(
                     med_date_entry.get_date().isoformat() if has_next_med_var.get() else None
                 ),
-                medication_every_days=period_var.get(),
-                medication_dose=dose_var.get().strip() or None,
+                medication_every_days=period_var.get() if has_next_med_var.get() else None,
+                medication_dose=(dose_var.get().strip() or None)
+                if has_next_med_var.get()
+                else None,
                 next_medical_visit_date=(
                     med_visit_entry.get_date().isoformat() if has_next_medical_var.get() else None
                 ),
@@ -322,6 +328,7 @@ def show_onboarding_dialog(parent, app_service=None) -> bool:
     text_wraplength = max(680, target_width - (pad * 10))
     welcome_body_label.configure(wraplength=text_wraplength)
     help_body_label.configure(wraplength=text_wraplength)
+    privacy_label.configure(wraplength=text_wraplength)
 
     dlg.update_idletasks()
     target_width, target_height = expand_window_size_to_requested_layout(
@@ -352,7 +359,8 @@ def _build_summary_text(
         f"- {t('onboarding.summary_next_med')}: "
         f"{med_date if has_next_med else t('common.not_set')}",
         f"- {t('onboarding.summary_period')}: {period if has_next_med else t('common.not_set')}",
-        f"- {t('onboarding.summary_dose')}: {dose or t('common.not_set')}",
+        f"- {t('onboarding.summary_dose')}: "
+        f"{dose if has_next_med and dose else t('common.not_set')}",
         f"- {t('onboarding.summary_next_medical')}: "
         f"{med_visit if has_next_medical else t('common.not_set')}",
         f"- {t('onboarding.summary_next_psych')}: "
