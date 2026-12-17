@@ -161,10 +161,12 @@ def run_profile_export_flow(parent: Tk | Toplevel | None) -> None:
 
 def run_profile_import_flow(parent: Tk | Toplevel | None) -> bool:
     """Restore a protected backup or explicitly selected legacy folder."""
-    protected = messagebox.askyesnocancel(
-        t("menu.config"),
-        t("config.profile_transfer.import_format"),
-        parent=parent,
+    title = t("menu.config")
+    message = t("config.profile_transfer.import_format")
+    protected = (
+        messagebox.askyesnocancel(title, message)
+        if parent is None
+        else messagebox.askyesnocancel(title, message, parent=parent)
     )
     if protected is None:
         return False
