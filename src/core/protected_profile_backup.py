@@ -52,15 +52,13 @@ def _check_audio_inventory(store: ProtectedStateStore, expected: set[str]) -> No
         raise DataStoreError("Protected audio inventory differs from the catalog.")
 
 
-def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
-    """Collect and verify the logical contents of an inactive completed stage.
-
-    Close all writers first. Detect ordinary concurrent state/catalog changes.
-    Refuse incomplete or unknown state formats and uncatalogued audio objects.
-    """
+def validated_stage_catalog(
+    snapshot: ProtectedSnapshot,
+) -> tuple[dict[str, bytes], dict[str, UUID]]:
+    """Validate the completed stage's authenticated logical documents and catalog."""
+    # The caller separately authenticates every physical audio object.
     try:
-        initial = store.load()
-        state = initial.state
+        state = snapshot.state
         if (
             set(state) != {"format", "migration_complete", "documents", "audio"}
             or state["format"] != "legacy-snapshot-v1"
@@ -105,9 +103,25 @@ def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
             remaining -= entry["bytes"]
         if len({name.casefold() for name in identities}) != len(identities):
             raise DataStoreError("Conflicting protected audio names.")
+        return contents, identities
+    except (ValueError, UnicodeError) as exc:
+        raise DataStoreError("Protected stage catalog could not be verified.") from exc
+
+
+def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
+    """Collect and verify the logical contents of an inactive completed stage.
+
+    Close all writers first. Detect ordinary concurrent state/catalog changes.
+    Refuse incomplete or unknown state formats and uncatalogued audio objects.
+    """
+    try:
+        initial = store.load()
+        contents, identities = validated_stage_catalog(initial)
+        audio = initial.state["audio"]
+        expected = {identity.hex + ".ttaudio" for identity in identities.values()}
         _check_audio_inventory(store, expected)
         for name, identity in identities.items():
-            data = store.read_audio(identity)
+            data = store.read_audio(identity, expected_revision=initial.revision)
             if (
                 len(data) != audio[name]["bytes"]
                 or hashlib.sha256(data).hexdigest() != audio[name]["sha256"]

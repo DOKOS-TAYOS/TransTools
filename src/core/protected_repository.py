@@ -57,7 +57,7 @@ def _documents(snapshot: ProtectedSnapshot) -> dict[str, str]:
             raise DataStoreError("Invalid protected document catalog.")
         documents[name] = value.encode("utf-8")
     checked = validate_legacy_snapshot(documents)
-    _check_documents(checked, state["audio"])
+    validate_application_documents(checked, state["audio"])
     return checked
 
 
@@ -70,7 +70,7 @@ def _audio_references(history: dict[str, Any]) -> list[tuple[Any, Any]]:
     ]
 
 
-def _check_documents(documents: dict[str, str], catalog: dict[str, Any]) -> None:
+def validate_application_documents(documents: dict[str, str], catalog: dict[str, Any]) -> None:
     """Reject future/unsupported schema versions and dangling protected references."""
     for name in (_PROFILE, _HISTORY):
         document = json.loads(documents[name])
@@ -86,7 +86,7 @@ def _check_update(documents: dict[str, str], catalog: dict[str, Any]) -> None:
     """Enforce the existing portable snapshot bounds after every update."""
     encoded = {name: value.encode("utf-8") for name, value in documents.items()}
     validate_legacy_snapshot(encoded)
-    _check_documents(documents, catalog)
+    validate_application_documents(documents, catalog)
     if (
         len(documents) + len(catalog) > MAX_MANAGED_FILES
         or sum(len(value) for value in encoded.values())
@@ -95,7 +95,7 @@ def _check_update(documents: dict[str, str], catalog: dict[str, Any]) -> None:
         raise DataStoreError("Protected logical snapshot exceeds the size or file-count limit.")
 
 
-def _validate_recorded_wav(data: bytes) -> None:
+def validate_recorded_wav(data: bytes) -> None:
     """Accept bounded complete PCM WAV bytes, never a path or a temporary file."""
     if not isinstance(data, bytes) or len(data) > MAX_PLAINTEXT_BYTES:
         raise DataStoreError("Invalid or oversized protected recording.")
@@ -190,7 +190,7 @@ class ProtectedApplicationRepository:
         An audio-only choice does not rewrite either document. Logical references
         survive portable restoration, which generates new local audio object UUIDs.
         """
-        _validate_recorded_wav(wav)
+        validate_recorded_wav(wav)
         snapshot, documents = self._open()
         object_id = uuid4()
         name = f"audio/recording_{uuid4().hex}.wav"
