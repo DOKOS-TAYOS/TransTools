@@ -15,8 +15,9 @@ from i18n import t
 from utils import DataStoreError, get_logger
 from utils.datetime_utils import utc_now_iso
 
-from .privacy import VoicePrivacyService
-from .repository import ISO_DATE, StateRepository
+from .privacy import VoiceMetricsCipher, VoicePrivacyService
+from .protected_repository import ProtectedApplicationRepository
+from .repository import ISO_DATE, ProfileRepository, StateRepository
 from .types import (
     AppointmentPrepRecord,
     AppointmentType,
@@ -72,8 +73,8 @@ class AppService:
 
     def __init__(
         self,
-        repository: StateRepository | None = None,
-        privacy: VoicePrivacyService | None = None,
+        repository: ProfileRepository | None = None,
+        privacy: VoiceMetricsCipher | None = None,
         contacts_path: Path | None = None,
     ) -> None:
         """Initialize service facade.
@@ -83,8 +84,13 @@ class AppService:
             privacy: Optional privacy service.
             contacts_path: Optional contacts file path (default: src/data/contacts.json).
         """
-        self.repository = repository or StateRepository()
-        self.privacy = privacy or VoicePrivacyService()
+        self.repository = repository if repository is not None else StateRepository()
+        if isinstance(self.repository, ProtectedApplicationRepository):
+            if privacy is not None:
+                raise DataStoreError("Protected services must use their authenticated voice key.")
+            self.privacy = self.repository.voice_privacy()
+        else:
+            self.privacy = privacy if privacy is not None else VoicePrivacyService()
         self.contacts_path = contacts_path or get_contacts_path()
         self._initialize_state()
 

@@ -25,20 +25,10 @@ class FernetProtocol(Protocol):
         ...
 
 
-class VoicePrivacyService:
-    """Encrypt/decrypt sensitive voice metrics with a local key."""
+class VoiceMetricsCipher:
+    """Shared metric codec; subclasses supply the key without changing the format."""
 
-    def __init__(self, key_path: Path | None = None) -> None:
-        """Initialize service.
-
-        Args:
-            key_path: Optional key file path for tests.
-        """
-        if key_path is None:
-            key_path = get_output_dir() / ".voice_metrics.key"
-        self.key_path = key_path
-        self.key_path.parent.mkdir(parents=True, exist_ok=True)
-        self._fernet: FernetProtocol = self._build_fernet()
+    _fernet: FernetProtocol
 
     def encrypt_metrics(self, payload: dict[str, Any]) -> str:
         """Encrypt a metrics dictionary.
@@ -69,6 +59,31 @@ class VoicePrivacyService:
         except Exception:
             logger.warning("Could not decrypt voice metrics entry")
             return None
+
+
+class InMemoryVoicePrivacyService(VoiceMetricsCipher):
+    """Use an authenticated existing key without opening or creating any key file."""
+
+    def __init__(self, key: bytes) -> None:
+        from cryptography.fernet import Fernet
+
+        self._fernet = Fernet(key.strip())
+
+
+class VoicePrivacyService(VoiceMetricsCipher):
+    """Encrypt/decrypt sensitive voice metrics with a local key."""
+
+    def __init__(self, key_path: Path | None = None) -> None:
+        """Initialize service.
+
+        Args:
+            key_path: Optional key file path for tests.
+        """
+        if key_path is None:
+            key_path = get_output_dir() / ".voice_metrics.key"
+        self.key_path = key_path
+        self.key_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fernet = self._build_fernet()
 
     def _build_fernet(self) -> FernetProtocol:
         """Build a Fernet instance from local key file."""

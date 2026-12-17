@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from config.paths import (
     get_data_file_path,
@@ -461,6 +461,71 @@ def _atomic_save(path: Path, data: dict[str, Any]) -> None:
                 pass
 
 
+class ProfileRepository(Protocol):
+    """Storage interface used by application services."""
+
+    def load(self) -> dict[str, Any]: ...
+
+    def save(self, state: dict[str, Any]) -> None: ...
+
+
+def split_state(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Construct the normal persisted profile and historical documents."""
+    now = utc_now_iso()
+
+    profile = {
+        "schema_version": state.get("schema_version", SCHEMA_VERSION),
+        "created_at": state.get("created_at", now),
+        "updated_at": now,
+        "profile": state.get("profile", default_profile_state()["profile"]),
+        "health_config": state.get("health_config", default_profile_state()["health_config"]),
+        "habit_catalog": state.get("habit_catalog", default_profile_state()["habit_catalog"]),
+        "meta": _sanitize_meta(state.get("meta", default_profile_state()["meta"])),
+    }
+
+    history = {
+        "schema_version": state.get("schema_version", SCHEMA_VERSION),
+        "records": state.get("records", default_history_state()["records"]),
+    }
+    return profile, history
+
+
+def normalize_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Apply migrations to profile data."""
+    if not isinstance(raw, dict):
+        return default_profile_state()
+    current = _deep_merge_defaults(raw, default_profile_state())
+    current["schema_version"] = SCHEMA_VERSION
+    if isinstance(current.get("meta"), dict):
+        current["meta"].pop("help_shown", None)
+    current["habit_catalog"] = _merge_habit_catalog(
+        _normalize_habit_catalog(current.get("habit_catalog", [])),
+        _default_habit_catalog(),
+    )
+    return current
+
+
+def normalize_history(raw: dict[str, Any]) -> dict[str, Any]:
+    """Apply migrations to history data."""
+    if not isinstance(raw, dict):
+        return default_history_state()
+    current = _deep_merge_defaults(raw, default_history_state())
+    current["schema_version"] = SCHEMA_VERSION
+    allowed_habit_ids = {habit["id"] for habit in _default_habit_catalog()}
+    for row in current["records"].get("habits", []):
+        if not isinstance(row, dict):
+            continue
+        row["shown_habits"] = _normalize_habit_id_list(
+            row.get("shown_habits", []),
+            allowed_ids=allowed_habit_ids,
+        )
+        row["completed_habits"] = _normalize_habit_id_list(
+            row.get("completed_habits", []),
+            allowed_ids=allowed_habit_ids,
+        )
+    return current
+
+
 class StateRepository:
     """Versioned JSON repository with split profile/history storage."""
 
@@ -522,58 +587,15 @@ class StateRepository:
         Args:
             state: Full state dictionary.
         """
-        now = utc_now_iso()
-
-        profile = {
-            "schema_version": state.get("schema_version", SCHEMA_VERSION),
-            "created_at": state.get("created_at", now),
-            "updated_at": now,
-            "profile": state.get("profile", default_profile_state()["profile"]),
-            "health_config": state.get("health_config", default_profile_state()["health_config"]),
-            "habit_catalog": state.get("habit_catalog", default_profile_state()["habit_catalog"]),
-            "meta": _sanitize_meta(state.get("meta", default_profile_state()["meta"])),
-        }
+        profile, history = split_state(state)
         _atomic_save(self.paths.profile_file, profile)
-
-        history = {
-            "schema_version": state.get("schema_version", SCHEMA_VERSION),
-            "records": state.get("records", default_history_state()["records"]),
-        }
         _atomic_save(self.paths.history_file, history)
 
     def _migrate_profile(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Apply migrations to profile data."""
-        if not isinstance(raw, dict):
-            return default_profile_state()
-        current = _deep_merge_defaults(raw, default_profile_state())
-        current["schema_version"] = SCHEMA_VERSION
-        if isinstance(current.get("meta"), dict):
-            current["meta"].pop("help_shown", None)
-        current["habit_catalog"] = _merge_habit_catalog(
-            _normalize_habit_catalog(current.get("habit_catalog", [])),
-            _default_habit_catalog(),
-        )
-        return current
+        return normalize_profile(raw)
 
     def _migrate_history(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Apply migrations to history data."""
-        if not isinstance(raw, dict):
-            return default_history_state()
-        current = _deep_merge_defaults(raw, default_history_state())
-        current["schema_version"] = SCHEMA_VERSION
-        allowed_habit_ids = {habit["id"] for habit in _default_habit_catalog()}
-        for row in current["records"].get("habits", []):
-            if not isinstance(row, dict):
-                continue
-            row["shown_habits"] = _normalize_habit_id_list(
-                row.get("shown_habits", []),
-                allowed_ids=allowed_habit_ids,
-            )
-            row["completed_habits"] = _normalize_habit_id_list(
-                row.get("completed_habits", []),
-                allowed_ids=allowed_habit_ids,
-            )
-        return current
+        return normalize_history(raw)
 
     def _apply_legacy_bootstrap_if_available(self, state: dict[str, Any]) -> dict[str, Any]:
         """Bootstrap from legacy voice JSON if present."""
