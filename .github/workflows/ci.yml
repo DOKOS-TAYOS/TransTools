@@ -52,7 +52,32 @@ jobs:
         run: ruff check src tests
 
       - name: Pyright
-        run: pyright
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+          result = subprocess.run(["pyright", "--outputjson"], capture_output=True, text=True)
+          print(result.stdout)
+          if result.stderr:
+              print(result.stderr)
+          try:
+              report = json.loads(result.stdout)
+              for diagnostic in report.get("generalDiagnostics", []):
+                  if diagnostic["severity"] != "error":
+                      continue
+                  try:
+                      file = Path(diagnostic["file"]).relative_to(Path.cwd()).as_posix()
+                  except ValueError:
+                      file = Path(diagnostic["file"]).name
+                  line = diagnostic["range"]["start"]["line"] + 1
+                  message = diagnostic["message"].replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+                  print(f"::error file={file},line={line},title=Pyright::{message}")
+          except (ValueError, KeyError):
+              pass
+          raise SystemExit(result.returncode)
+          PY
 
       - name: Pip audit
         if: github.event_name != 'pull_request'
