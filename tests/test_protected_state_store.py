@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -17,12 +18,16 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from core import protected_backup
 from core.active_profile_crypto import WindowsUserKeyProtector
 from core.legacy_profile_migration import stage_closed_legacy_profile
+from core.privacy import VoicePrivacyService
 from core.protected_profile_backup import (
     export_completed_stage,
     restore_to_new_stage,
     snapshot_completed_stage,
 )
+from core.protected_repository import ProtectedApplicationRepository
 from core.protected_state_store import ProtectedStateStore
+from core.service import AppService
+from core.types import VoiceAnalysisResult
 from utils import DataStoreError
 
 
@@ -469,3 +474,121 @@ def test_windows_dpapi_portable_restore_reopen(tmp_path: Path) -> None:
     assert snapshot_completed_stage(
         ProtectedStateStore(restored / "profile.ttstate", WindowsUserKeyProtector())
     ) == expected
+
+
+def test_protected_application_service_roundtrip_without_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+
+    def unexpected_key_file(_self: VoicePrivacyService, *_args, **_kwargs) -> None:
+        pytest.fail("Protected application must not initialize a plaintext voice key file.")
+
+    monkeypatch.setattr(VoicePrivacyService, "__init__", unexpected_key_file)
+    repository = ProtectedApplicationRepository(store)
+    service = AppService(repository=repository, contacts_path=tmp_path / "contacts.json")
+    service.complete_onboarding("synthetic-new-profile")
+    service.add_voice_record(
+        date(2026, 1, 1),
+        VoiceAnalysisResult(210.0, 10.0, 180.0, 220.0, 0.1, [0.2, 0.3, 0.5]),
+        None,
+        None,
+    )
+    reopened = AppService(
+        repository=ProtectedApplicationRepository(store), contacts_path=tmp_path / "contacts.json"
+    )
+    state = reopened.get_state()
+    assert state["profile"]["first_name"] == "synthetic-new-profile"
+    assert not reopened.needs_onboarding()
+    assert reopened.privacy.decrypt_metrics(
+        state["records"]["voice"][0]["tone_encrypted"]
+    ) == {"synthetic_pitch": 100}
+    assert reopened.privacy.decrypt_metrics(
+        state["records"]["voice"][1]["tone_encrypted"]
+    ) == {
+        "pitch_mean_hz": 210.0,
+        "pitch_std_hz": 10.0,
+        "pitch_min_hz": 180.0,
+        "pitch_max_hz": 220.0,
+    }
+    logical = snapshot_completed_stage(store)
+    assert logical[".voice_metrics.key"] == expected[".voice_metrics.key"]
+    assert logical["audio/synthetic.wav"] == expected["audio/synthetic.wav"]
+    assert json.loads(logical["patient_profile.json"])["alias"] == "synthetic-private-alias"
+    assert b"synthetic-new-profile" not in store.path.read_bytes()
+    assert not list(stage.rglob("*.json"))
+    assert not list(stage.rglob("*.wav"))
+    assert not list(stage.rglob(".voice_metrics.key"))
+    _assert_source(source, expected)
+    backup = tmp_path / "updated.ttbackup"
+    export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    destination = tmp_path / "restored"
+    other_protector = TestOnlyProtector()
+    restore_to_new_stage(backup, destination, _PORTABLE_PASSWORD, other_protector)
+    assert snapshot_completed_stage(
+        ProtectedStateStore(destination / "profile.ttstate", other_protector)
+    ) == logical
+
+
+def test_protected_application_save_rejects_stale_or_detached_state(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    stale = repository.load()
+    fresh = repository.load()
+    foreign = ProtectedApplicationRepository(store).load()
+    fresh["profile"]["first_name"] = "synthetic-first-update"
+    repository.save(fresh)
+    original = store.path.read_bytes()
+    for rejected in (stale, fresh, dict(repository.load()), foreign):
+        rejected["profile"]["first_name"] = "synthetic-rejected-update"
+        with pytest.raises(DataStoreError):
+            repository.save(rejected)
+        assert store.path.read_bytes() == original
+    assert repository.load()["profile"]["first_name"] == "synthetic-first-update"
+
+
+@pytest.mark.parametrize("operation", ["new", "change", "remove"])
+def test_protected_application_rejects_audio_reference_edits(
+    tmp_path: Path, operation: str
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    state = repository.load()
+    voice = state["records"]["voice"]
+    if operation == "new":
+        voice.append({"id": "new", "audio_saved_path": "new.wav"})
+    elif operation == "change":
+        voice[0]["audio_saved_path"] = "other.wav"
+    else:
+        voice.clear()
+    original = store.path.read_bytes()
+    with pytest.raises(DataStoreError):
+        repository.save(state)
+    assert store.path.read_bytes() == original
+    assert snapshot_completed_stage(store) == expected
+    _assert_source(source, expected)
+
+
+def test_protected_application_refuses_external_privacy_key(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    repository = ProtectedApplicationRepository(
+        ProtectedStateStore(stage / "profile.ttstate", protector)
+    )
+    other = VoicePrivacyService(tmp_path / "synthetic-test.key")
+    with pytest.raises(DataStoreError):
+        AppService(repository=repository, privacy=other)
