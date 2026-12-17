@@ -238,3 +238,47 @@ class ProtectedStateStore:
                 raise DataStoreError("Protected state roundtrip was not lossless.")
             _write_ciphertext(self.path, data, create=False)
             return updated
+
+    def _audio_path(self, object_id: UUID, *, create_dir: bool) -> Path:
+        # Keep each state's immutable audio objects in its own sibling directory.
+        if not isinstance(object_id, UUID):
+            raise DataStoreError("Invalid protected audio identity.")
+        directory = self.path.with_name(self.path.name + ".audio")
+        if directory.is_symlink() or directory.is_junction():
+            raise DataStoreError("Unsafe protected audio directory.")
+        try:
+            if create_dir:
+                directory.mkdir(mode=0o700, exist_ok=True)
+            if not directory.is_dir():
+                raise DataStoreError("Protected audio directory is unavailable.")
+        except OSError as exc:
+            raise DataStoreError("Protected audio directory is unavailable.") from exc
+        path = directory / (object_id.hex + ".ttaudio")
+        _check_path(path)
+        return path
+
+    def write_audio(self, object_id: UUID, data: bytes, *, expected_revision: str) -> None:
+        """Publish an immutable authenticated object; never overwrite another object.
+
+        The state and object are separate transactions. A caller must handle
+        unreferenced objects and only publish a catalog after verifying them.
+        """
+        with _exclusive_lock(self.lock_path):
+            snapshot, key, _ = self._open(self._read())
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; reload before writing audio.")
+            path = self._audio_path(object_id, create_dir=True)
+            envelope = seal_profile_data(key, data, purpose="audio", object_id=object_id)
+            _write_ciphertext(path, envelope, create=True)
+
+    def read_audio(self, object_id: UUID) -> bytes:
+        """Read an authentic bounded audio object without creating one."""
+        with _exclusive_lock(self.lock_path):
+            _, key, _ = self._open(self._read())
+            path = self._audio_path(object_id, create_dir=False)
+            try:
+                with path.open("rb") as stream:
+                    envelope = stream.read(MAX_PLAINTEXT_BYTES + 65)
+            except OSError as exc:
+                raise DataStoreError("Protected audio could not be read.") from exc
+            return open_profile_data(key, envelope, purpose="audio", object_id=object_id)
