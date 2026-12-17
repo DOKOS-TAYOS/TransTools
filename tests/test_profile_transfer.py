@@ -213,7 +213,7 @@ def test_delete_user_profile_removes_profile_history_key_and_audio() -> None:
         _write_text(target_dir / ".voice_metrics.key", "secret-key")
         _write_text(target_dir / "audio" / "clip.wav", "fake-audio")
 
-        delete_user_profile(target_dir=target_dir)
+        delete_user_profile(target_dir=target_dir, legacy_dir=temp_dir / "legacy")
 
         assert not (target_dir / "patient_profile.json").exists()
         assert not (target_dir / "patient_history.json").exists()
@@ -240,6 +240,9 @@ def test_delete_user_profile_also_removes_legacy_copy_that_would_be_remigrated(
         _write_text(legacy_dir / "patient_history.json", '{"records":["legacy-day"]}')
         _write_text(legacy_dir / ".voice_metrics.key", "legacy-key")
         _write_text(legacy_dir / "audio" / "legacy.wav", "legacy-audio")
+        _write_text(legacy_dir / "trans_tools_data.json", '{"records":[]}')
+        _write_text(target_dir / "trans_tools_data.json", '{"records":[]}')
+        _write_text(target_dir / "unrelated.txt", "keep")
 
         monkeypatch.setattr(profile_transfer, "get_output_dir", lambda: target_dir)
         monkeypatch.setattr(
@@ -259,5 +262,27 @@ def test_delete_user_profile_also_removes_legacy_copy_that_would_be_remigrated(
         assert not (legacy_dir / "patient_history.json").exists()
         assert not (legacy_dir / ".voice_metrics.key").exists()
         assert not (legacy_dir / "audio").exists()
+        assert not (legacy_dir / "trans_tools_data.json").exists()
+        assert not (target_dir / "trans_tools_data.json").exists()
+        assert (target_dir / "unrelated.txt").read_text(encoding="utf-8") == "keep"
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_delete_user_profile_reports_audio_removal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An incomplete deletion must not be reported as successful."""
+    target_dir = tmp_path / "current"
+    _write_text(target_dir / "audio" / "clip.wav", "fake-audio")
+    _write_text(target_dir / "patient_profile.json", '{"name":"Alex"}')
+
+    def fail_remove_audio(path: Path) -> None:
+        raise PermissionError("locked audio directory")
+
+    monkeypatch.setattr(profile_transfer.shutil, "rmtree", fail_remove_audio)
+    with pytest.raises(DataStoreError, match="No se pudo borrar el perfil"):
+        delete_user_profile(target_dir=target_dir, legacy_dir=tmp_path / "legacy")
+
+    assert (target_dir / "audio" / "clip.wav").exists()
+    assert (target_dir / "patient_profile.json").exists()

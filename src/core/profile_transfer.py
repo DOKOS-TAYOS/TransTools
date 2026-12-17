@@ -118,16 +118,21 @@ def delete_user_profile(
     """
     destination = (target_dir or get_output_dir()).expanduser().resolve()
     legacy_destination = (legacy_dir or get_legacy_output_dir()).expanduser().resolve()
+    # Delete the legacy source first so it cannot repopulate the current profile.
     roots = [destination]
     if legacy_destination != destination:
-        roots.append(legacy_destination)
+        roots.insert(0, legacy_destination)
 
     try:
         for root in roots:
+            # The old single-file history can be bootstrapped on the next launch.
+            (root / "trans_tools_data.json").unlink(missing_ok=True)
+            for dir_name in _OPTIONAL_PROFILE_DIRS:
+                directory = root / dir_name
+                if directory.exists() or directory.is_symlink():
+                    shutil.rmtree(directory)
             for file_name in _REQUIRED_PROFILE_FILES:
                 (root / file_name).unlink(missing_ok=True)
-            for dir_name in _OPTIONAL_PROFILE_DIRS:
-                shutil.rmtree(root / dir_name, ignore_errors=True)
     except Exception as exc:
         logger.exception("Profile deletion failed: %s", exc)
         raise DataStoreError(f"No se pudo borrar el perfil: {exc}") from exc
