@@ -148,7 +148,7 @@ Tambien permite:
 - importar un perfil exportado
 - borrar el perfil local completo
 
-El borrado completo pide escribir `BORRAR` como confirmacion explicita.
+El borrado completo pide escribir `BORRAR` como confirmacion explicita. Elimina tambien el historial local heredado que podria restaurarse al iniciar la app. Las copias exportadas, los archivos compartidos y otros archivos ajenos al perfil no se eliminan automaticamente. Si el borrado de archivos gestionados falla, se informa del error.
 
 ## Privacidad y tratamiento de datos
 
