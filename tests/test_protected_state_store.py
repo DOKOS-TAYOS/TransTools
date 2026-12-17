@@ -36,6 +36,11 @@ from core.protected_profile_backup import (
     restore_to_new_stage,
     snapshot_completed_stage,
 )
+from core.protected_profile_selection import (
+    SELECTION_FILE,
+    SLOTS_DIRECTORY,
+    ProtectedProfileSelection,
+)
 from core.protected_repository import ProtectedApplicationRepository
 from core.protected_state_store import ProtectedStateStore
 from core.service import AppService
@@ -1177,4 +1182,244 @@ def test_mapping_rechecks_inventory_under_commit_lock(
     with pytest.raises(DataStoreError):
         apply_legacy_audio_mapping(store, source, plan, confirmed=True)
     assert store.path.read_bytes() == before
+    _assert_source(source, expected)
+
+
+def _selection_fixture(
+    tmp_path: Path, *, valid_wav: bool = True, logical_reference: bool = True,
+) -> tuple[Path, Path, UUID, TestOnlyProtector, dict[str, bytes]]:
+    root, source = tmp_path / "registry", tmp_path / "source"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    expected = _legacy_source(source)
+    if valid_wav:
+        expected["audio/synthetic.wav"] = _synthetic_wav()
+        (source / "audio/synthetic.wav").write_bytes(expected["audio/synthetic.wav"])
+    if logical_reference:
+        history = json.loads(expected["patient_history.json"])
+        history["records"]["voice"][0]["audio_saved_path"] = (
+            AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+        )
+        expected["patient_history.json"] = json.dumps(history).encode()
+        (source / "patient_history.json").write_bytes(expected["patient_history.json"])
+    protector = TestOnlyProtector()
+    slot = uuid4()
+    stage_closed_legacy_profile(source, root / SLOTS_DIRECTORY / slot.hex, protector)
+    return root, source, slot, protector, expected
+
+
+def test_initial_selection_and_reopen_without_plaintext_fallback(tmp_path: Path) -> None:
+    root, source, slot, protector, expected = _selection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    marker = root / SELECTION_FILE
+    stage = root / SLOTS_DIRECTORY / slot.hex
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    original = store.load()
+    before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    assert not marker.exists()
+    plan = registry.review_initial(slot)
+    assert plan.ready
+    assert plan.profile_id == original.profile_id
+    assert not marker.exists()
+    with pytest.raises(DataStoreError):
+        registry.select_initial(plan, confirmed=False)
+    assert not marker.exists()
+    registry.select_initial(plan, confirmed=True)
+    selection_bytes = marker.read_bytes()
+    assert slot.hex.encode() not in selection_bytes
+    assert original.profile_id.hex.encode() not in selection_bytes
+    assert expected[".voice_metrics.key"].strip() not in selection_bytes
+    assert before == {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+    reopened = ProtectedProfileSelection(root, protector).open_selected()
+    assert reopened.read_recording(
+        AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+    ) == _synthetic_wav()
+    state = reopened.load()
+    state["profile"]["first_name"] = "synthetic-new-name"
+    reopened.save(state)
+    assert marker.read_bytes() == selection_bytes
+    assert (
+        ProtectedProfileSelection(root, protector).open_selected().load()["profile"]["first_name"]
+        == "synthetic-new-name"
+    )
+    assert not list(root.rglob("*.wav"))
+    with pytest.raises(DataStoreError):
+        registry.select_initial(plan, confirmed=True)
+    assert marker.read_bytes() == selection_bytes
+    _assert_source(source, expected)
+    # A missing marker is recovery, not an instruction to select a nearby slot.
+    marker.unlink()
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    assert not marker.exists()
+    assert store.load().profile_id == original.profile_id
+
+
+@pytest.mark.parametrize(
+    ("valid_wav", "logical_reference", "invalid", "unresolved"),
+    [(False, True, 1, 0), (True, False, 0, 1), (False, False, 1, 1)],
+)
+def test_initial_selection_refuses_unresolved_or_invalid_recordings(
+    tmp_path: Path, valid_wav: bool, logical_reference: bool, invalid: int, unresolved: int,
+) -> None:
+    root, source, slot, protector, expected = _selection_fixture(
+        tmp_path, valid_wav=valid_wav, logical_reference=logical_reference
+    )
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_initial(slot)
+    assert plan.invalid_recordings == invalid
+    assert plan.unresolved_references == unresolved
+    assert not plan.ready
+    with pytest.raises(DataStoreError):
+        registry.select_initial(plan, confirmed=True)
+    assert not (root / SELECTION_FILE).exists()
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["marker", "wrong-key", "wrong-id", "missing-slot", "state"])
+def test_open_selected_fails_closed_even_with_another_valid_slot(
+    tmp_path: Path, damage: str,
+) -> None:
+    root, source, slot, protector, expected = _selection_fixture(tmp_path)
+    alternate = root / SLOTS_DIRECTORY / uuid4().hex
+    stage_closed_legacy_profile(source, alternate, protector)
+    registry = ProtectedProfileSelection(root, protector)
+    registry.select_initial(registry.review_initial(slot), confirmed=True)
+    marker = root / SELECTION_FILE
+    stage = root / SLOTS_DIRECTORY / slot.hex
+    if damage == "marker":
+        marker.write_bytes(b"synthetic-damaged")
+    elif damage == "wrong-key":
+        registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    elif damage == "wrong-id":
+        selector = ProtectedStateStore(marker, protector)
+        snapshot = selector.load()
+        value = {**snapshot.state, "profile_id": uuid4().hex}
+        selector.save(value, expected_revision=snapshot.revision)
+    elif damage == "missing-slot":
+        stage.rename(root / SLOTS_DIRECTORY / uuid4().hex)
+    else:
+        (stage / "profile.ttstate").write_bytes(b"synthetic-damaged")
+    before = marker.read_bytes()
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    assert marker.read_bytes() == before
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("change", ["state", "inventory", "damaged"])
+def test_initial_selection_rejects_stale_review(tmp_path: Path, change: str) -> None:
+    root, source, slot, protector, expected = _selection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_initial(slot)
+    store = ProtectedStateStore(root / SLOTS_DIRECTORY / slot.hex / "profile.ttstate", protector)
+    first = store.load()
+    if change == "state":
+        store.save(first.state, expected_revision=first.revision)
+    elif change == "inventory":
+        store.write_audio(uuid4(), _synthetic_wav(), expected_revision=first.revision)
+    else:
+        object_id = plan.inventory[0].object_id
+        path = store.path.with_name(store.path.name + ".audio") / (object_id.hex + ".ttaudio")
+        path.write_bytes(b"synthetic-damaged")
+    with pytest.raises(DataStoreError):
+        registry.select_initial(plan, confirmed=True)
+    assert not (root / SELECTION_FILE).exists()
+    _assert_source(source, expected)
+
+
+def test_initial_selector_rechecks_locked_stage_after_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, source, slot, protector, expected = _selection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_initial(slot)
+    original = ProtectedStateStore._locked_verified_snapshot
+
+    def changed(self, *, expected_revision, expected_inventory):
+        self.write_audio(uuid4(), _synthetic_wav(), expected_revision=expected_revision)
+        return original(
+            self, expected_revision=expected_revision, expected_inventory=expected_inventory
+        )
+
+    monkeypatch.setattr(ProtectedStateStore, "_locked_verified_snapshot", changed)
+    with pytest.raises(DataStoreError):
+        registry.select_initial(plan, confirmed=True)
+    assert not (root / SELECTION_FILE).exists()
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_initial_selection_uncertain_publication_never_deletes_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool,
+) -> None:
+    root, source, slot, protector, expected = _selection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_initial(slot)
+    original = ProtectedStateStore.create
+
+    def fail(self, state):
+        if self.path.name != SELECTION_FILE:
+            return original(self, state)
+        if after_publish:
+            original(self, state)
+        raise DataStoreError("Synthetic selection publication failure.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProtectedStateStore, "create", fail)
+        with pytest.raises(DataStoreError):
+            registry.select_initial(plan, confirmed=True)
+    assert (root / SELECTION_FILE).exists() is after_publish
+    if after_publish:
+        assert registry.open_selected().read_recording(
+            AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+        ) == _synthetic_wav()
+    else:
+        with pytest.raises(DataStoreError):
+            registry.open_selected()
+    _assert_source(source, expected)
+
+
+def test_initial_selection_has_one_no_clobber_winner(tmp_path: Path) -> None:
+    root, source, first_slot, protector, expected = _selection_fixture(tmp_path)
+    second_slot = uuid4()
+    stage_closed_legacy_profile(source, root / SLOTS_DIRECTORY / second_slot.hex, protector)
+    registry = ProtectedProfileSelection(root, protector)
+    plans = [registry.review_initial(slot) for slot in (first_slot, second_slot)]
+    barrier = Barrier(2)
+
+    def attempt(plan):
+        barrier.wait(timeout=10)
+        try:
+            registry.select_initial(plan, confirmed=True)
+            return True
+        except DataStoreError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, plans))
+    assert results.count(True) == 1
+    marker = ProtectedStateStore(root / SELECTION_FILE, protector).load()
+    winner = plans[results.index(True)]
+    assert marker.state["profile_id"] == winner.profile_id.hex
+    assert marker.state["slot_id"] == winner.slot_id.hex
+    assert registry.open_selected().read_recording(
+        AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+    ) == _synthetic_wav()
+    _assert_source(source, expected)
+
+
+def test_selection_refuses_legacy_root_and_no_implicit_creation(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    for root in (source, tmp_path / "missing"):
+        registry = ProtectedProfileSelection(root, protector)
+        with pytest.raises(DataStoreError):
+            registry.review_initial(uuid4())
+        with pytest.raises(DataStoreError):
+            registry.open_selected()
+        assert not (root / SELECTION_FILE).exists()
+    assert not (tmp_path / "missing").exists()
     _assert_source(source, expected)
