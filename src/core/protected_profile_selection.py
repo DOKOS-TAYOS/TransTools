@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX
+from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX, stage_fresh_profile
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_repository import (
     ProtectedApplicationRepository,
@@ -145,6 +145,45 @@ class ProtectedProfileSelection:
         return ProfileSelectionPlan(
             slot_id, snapshot.profile_id, snapshot.revision, inventory, unresolved, invalid
         )
+
+    def stage_fresh_initial(
+        self, slot_id: UUID, *, confirmed: bool,
+    ) -> ProfileSelectionPlan:
+        """Stage a new blank profile, never selecting or overwriting anything.
+
+        Require a dedicated pristine registry. An existing slot or selector
+        lock is evidence of prior activity, not permission to start over.
+        The returned plan still needs a separate explicit selection.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm creation of a new protected profile.")
+        if not isinstance(slot_id, UUID):
+            raise DataStoreError("Select an explicit opaque protected slot.")
+        root = self._root()
+        slots = _safe_directory(root / SLOTS_DIRECTORY)
+        selector = self._selector()
+        self._require_absent(selector)
+        try:
+            if {entry.name for entry in root.iterdir()} != {SLOTS_DIRECTORY} or any(
+                slots.iterdir()
+            ):
+                raise DataStoreError("Registry is not pristine; review existing profiles.")
+        except OSError:
+            raise DataStoreError("Protected registry could not be inspected.") from None
+        staged = stage_fresh_profile(slots / slot_id.hex, self._protector)
+        plan = self.review_initial(slot_id)
+        if (
+            plan.profile_id != staged.profile_id
+            or plan.revision != staged.revision
+            or not plan.ready
+        ):
+            raise DataStoreError("Fresh protected stage differs; preserve it for review.")
+        try:
+            if {entry.name for entry in slots.iterdir()} != {slot_id.hex}:
+                raise DataStoreError("Competing protected stages exist; review before selection.")
+        except OSError:
+            raise DataStoreError("Protected slots could not be inspected.") from None
+        return plan
 
     def review_initial(self, slot_id: UUID) -> ProfileSelectionPlan:
         """Review one explicit completed slot; no selection record is written."""

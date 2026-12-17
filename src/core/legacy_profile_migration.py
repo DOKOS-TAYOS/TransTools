@@ -210,6 +210,29 @@ def _stage_snapshot(
         ) from exc
 
 
+def stage_fresh_profile(
+    destination: Path, protector: ProfileKeyProtector,
+) -> ProtectedSnapshot:
+    """Create a new inactive protected stage entirely from in-memory defaults.
+
+    The same completed-stage format supports later selection and portable
+    backup. No legacy source, existing key, history or plaintext files are read
+    or created. The destination must be absent; failure never permits overwrite.
+    """
+    from core.repository import default_history_state, default_profile_state
+
+    snapshot = {
+        "patient_profile.json": json.dumps(
+            default_profile_state(), ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8"),
+        "patient_history.json": json.dumps(
+            default_history_state(), ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8"),
+        ".voice_metrics.key": Fernet.generate_key(),
+    }
+    return _stage_snapshot(snapshot, destination, protector)
+
+
 def stage_authenticated_snapshot(
     snapshot: dict[str, bytes], destination: Path, protector: ProfileKeyProtector
 ) -> ProtectedSnapshot:
