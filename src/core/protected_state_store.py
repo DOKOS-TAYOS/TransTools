@@ -403,6 +403,23 @@ class ProtectedStateStore:
                 raise DataStoreError("Protected profile changed; inspect it again.")
             return self._inspect_audio_inventory(key)
 
+    @contextmanager
+    def _locked_verified_snapshot(
+        self, *, expected_revision: str, expected_inventory: tuple[AudioObjectInfo, ...]
+    ) -> Iterator[ProtectedSnapshot]:
+        """Hold the exact reviewed stage stable while publishing a separate selector.
+
+        The caller must not re-enter this store or acquire locks in reverse order.
+        This protects cooperating writers, not hostile same-user filesystem edits.
+        """
+        with _exclusive_lock(self.lock_path):
+            snapshot, key, _ = self._open(self._read())
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; inspect it again.")
+            if self._inspect_audio_inventory(key) != expected_inventory:
+                raise DataStoreError("Protected audio inventory changed; inspect it again.")
+            yield snapshot
+
     def save_with_verified_audio_inventory(
         self,
         state: dict[str, Any],
