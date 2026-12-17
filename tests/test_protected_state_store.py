@@ -40,6 +40,7 @@ from core.protected_profile_backup import (
 from core.protected_profile_selection import (
     SELECTION_FILE,
     SLOTS_DIRECTORY,
+    MissingSelectionRecoveryPlan,
     ProfileReselectionPlan,
     ProtectedProfileSelection,
 )
@@ -1734,6 +1735,187 @@ def test_reselection_competing_switches_have_one_winner(tmp_path: Path) -> None:
     winner = plans[results.index(True)]
     assert marker.state["slot_id"] == winner.target.slot_id.hex
     assert marker.state["profile_id"] == winner.target.profile_id.hex
+    registry.open_selected()
+    assert _profile_tree_bytes(root) == before
+    _assert_source(source, expected)
+
+
+def test_missing_selection_requires_explicit_review_and_confirmation(tmp_path: Path) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    initial = selector.load()
+    before = _profile_tree_bytes(root)
+    selector.path.unlink()
+    lock_bytes = selector.lock_path.read_bytes()
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    with pytest.raises(DataStoreError):
+        registry.review_initial(first)
+    plan = registry.review_missing_recovery(others[0])
+    assert plan.ready and plan.target.slot_id == others[0]
+    assert not selector.path.exists()
+    with pytest.raises(DataStoreError):
+        registry.recover_missing_selection(plan, confirmed=False)
+    assert not selector.path.exists()
+    registry.recover_missing_selection(plan, confirmed=True)
+    recovered = selector.load()
+    assert recovered.profile_id != initial.profile_id
+    assert recovered.state["slot_id"] == others[0].hex
+    assert recovered.state["profile_id"] == plan.target.profile_id.hex
+    assert others[0].hex.encode() not in selector.path.read_bytes()
+    assert registry.open_selected().read_recording(
+        AUDIO_REFERENCE_PREFIX + "audio/synthetic.wav"
+    ) == _synthetic_wav()
+    assert _profile_tree_bytes(root) == before
+    assert selector.lock_path.read_bytes() == lock_bytes
+    with pytest.raises(DataStoreError):
+        registry.recover_missing_selection(plan, confirmed=True)
+    assert selector.load() == recovered
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize(
+    "damage", ["present", "corrupt", "missing-lock", "unsafe-lock", "wrong-key"],
+)
+def test_missing_selection_recovery_refuses_ambiguous_or_present_marker(
+    tmp_path: Path, damage: str,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    if damage == "corrupt":
+        selector.path.write_bytes(b"synthetic-damaged")
+    elif damage != "present":
+        selector.path.unlink()
+        if damage in {"missing-lock", "unsafe-lock"}:
+            selector.lock_path.unlink()
+        if damage == "unsafe-lock":
+            selector.lock_path.mkdir()
+    registry = ProtectedProfileSelection(
+        root, TestOnlyProtector() if damage == "wrong-key" else protector
+    )
+    before = selector.path.read_bytes() if selector.path.exists() else None
+    profiles = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.review_missing_recovery(others[0])
+    assert (selector.path.read_bytes() if selector.path.exists() else None) == before
+    assert _profile_tree_bytes(root) == profiles
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("change", ["state", "inventory", "damaged", "lock-loss", "new-marker"])
+def test_missing_selection_recovery_rejects_stale_review(tmp_path: Path, change: str) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    initial = selector.load()
+    selector.path.unlink()
+    plan = registry.review_missing_recovery(others[0])
+    stage = ProtectedStateStore(
+        root / SLOTS_DIRECTORY / plan.target.slot_id.hex / "profile.ttstate", protector
+    )
+    snapshot = stage.load()
+    if change == "state":
+        stage.save(snapshot.state, expected_revision=snapshot.revision)
+    elif change == "inventory":
+        stage.write_audio(uuid4(), _synthetic_wav(), expected_revision=snapshot.revision)
+    elif change == "damaged":
+        stage.path.write_bytes(b"synthetic-damaged")
+    elif change == "lock-loss":
+        selector.lock_path.unlink()
+    else:
+        selector.create(initial.state)
+        assert selector.load().state["slot_id"] == first.hex
+    before = selector.path.read_bytes() if selector.path.exists() else None
+    profiles = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.recover_missing_selection(plan, confirmed=True)
+    assert (selector.path.read_bytes() if selector.path.exists() else None) == before
+    assert _profile_tree_bytes(root) == profiles
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("valid_wav,logical_reference", [(False, True), (True, False)])
+def test_missing_selection_recovery_refuses_unready_profile(
+    tmp_path: Path, valid_wav: bool, logical_reference: bool,
+) -> None:
+    root, source, slot, protector, expected = _selection_fixture(
+        tmp_path, valid_wav=valid_wav, logical_reference=logical_reference
+    )
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    # A previous attempted marker publication may have left only its lock.
+    selector.lock_path.touch()
+    registry = ProtectedProfileSelection(root, protector)
+    before = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.review_missing_recovery(slot)
+    assert not selector.path.exists()
+    assert _profile_tree_bytes(root) == before
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_missing_selection_recovery_preserves_uncertain_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    selector.path.unlink()
+    plan = registry.review_missing_recovery(others[0])
+    profiles = _profile_tree_bytes(root)
+    original = ProtectedStateStore.create
+
+    def fail(self: ProtectedStateStore, state: dict[str, Any]) -> ProtectedSnapshot:
+        if self.path.name != SELECTION_FILE:
+            return original(self, state)
+        if after_publish:
+            original(self, state)
+        raise DataStoreError("Synthetic recovery publication failure.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProtectedStateStore, "create", fail)
+        with pytest.raises(DataStoreError):
+            registry.recover_missing_selection(plan, confirmed=True)
+    assert selector.path.exists() is after_publish
+    assert selector.lock_path.is_file()
+    if after_publish:
+        assert selector.load().state["slot_id"] == others[0].hex
+        registry.open_selected()
+    else:
+        with pytest.raises(DataStoreError):
+            registry.open_selected()
+        assert registry.review_missing_recovery(others[0]) == plan
+    assert _profile_tree_bytes(root) == profiles
+    _assert_source(source, expected)
+
+
+def test_missing_selection_recovery_competing_reviews_create_only_one_marker(
+    tmp_path: Path,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path, alternatives=2)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    selector.path.unlink()
+    plans = [registry.review_missing_recovery(slot) for slot in others]
+    before = _profile_tree_bytes(root)
+    barrier = Barrier(2)
+
+    def attempt(plan: MissingSelectionRecoveryPlan) -> bool:
+        barrier.wait(timeout=10)
+        try:
+            registry.recover_missing_selection(plan, confirmed=True)
+            return True
+        except DataStoreError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, plans))
+    assert results.count(True) == 1
+    winner = plans[results.index(True)]
+    recovered = selector.load()
+    assert recovered.state["slot_id"] == winner.target.slot_id.hex
+    assert recovered.state["profile_id"] == winner.target.profile_id.hex
     registry.open_selected()
     assert _profile_tree_bytes(root) == before
     _assert_source(source, expected)

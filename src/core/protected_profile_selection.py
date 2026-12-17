@@ -71,6 +71,17 @@ class ProfileReselectionPlan:
         )
 
 
+@dataclass(frozen=True)
+class MissingSelectionRecoveryPlan:
+    """Explicit target review after loss of a previously attempted selector."""
+
+    target: ProfileSelectionPlan
+
+    @property
+    def ready(self) -> bool:
+        return self.target.ready
+
+
 def _safe_directory(path: Path) -> Path:
     if path.is_symlink() or path.is_junction() or not path.is_dir():
         raise DataStoreError("Protected registry or slot is missing or unsafe; review recovery.")
@@ -133,6 +144,22 @@ class ProtectedProfileSelection:
         path = selector.path
         if path.exists() or path.is_symlink() or path.is_junction():
             raise DataStoreError("A selection already exists; preserve it for explicit recovery.")
+
+    @classmethod
+    def _require_initial_absent(cls, selector: ProtectedStateStore) -> None:
+        cls._require_absent(selector)
+        lock = selector.lock_path
+        if lock.exists() or lock.is_symlink() or lock.is_junction():
+            raise DataStoreError("Prior selection activity; review explicit recovery.")
+
+    @classmethod
+    def _require_missing_recovery(cls, selector: ProtectedStateStore) -> None:
+        cls._require_absent(selector)
+        lock = selector.lock_path
+        # The persistent non-sensitive lock is only a sign of prior activity,
+        # not proof of the former selection or a substitute for an OS lock.
+        if lock.is_symlink() or lock.is_junction() or not lock.is_file():
+            raise DataStoreError("Missing or unsafe selection lock; review registry history.")
 
     @staticmethod
     def _require_present(selector: ProtectedStateStore) -> None:
@@ -213,9 +240,9 @@ class ProtectedProfileSelection:
 
     def review_initial(self, slot_id: UUID) -> ProfileSelectionPlan:
         """Review one explicit completed slot; no selection record is written."""
-        self._require_absent(self._selector())
+        self._require_initial_absent(self._selector())
         plan = self._review_stage(slot_id)
-        self._require_absent(self._selector())
+        self._require_initial_absent(self._selector())
         return plan
 
     def select_initial(self, plan: ProfileSelectionPlan, *, confirmed: bool) -> None:
@@ -232,7 +259,7 @@ class ProtectedProfileSelection:
         if self.review_initial(plan.slot_id) != plan:
             raise DataStoreError("Protected selection plan is stale; inspect again.")
         selector = self._selector()
-        self._require_absent(selector)
+        self._require_initial_absent(selector)
         state = {
             "format": _FORMAT,
             "slot_id": plan.slot_id.hex,
@@ -252,6 +279,60 @@ class ProtectedProfileSelection:
         self.open_selected()
         # If publication was ambiguous or the post-check fails, never delete an
         # existing authenticated selection or choose another slot automatically.
+
+    def review_missing_recovery(self, slot_id: UUID) -> MissingSelectionRecoveryPlan:
+        """Review one explicit ready target when a selector is absent.
+
+        The non-sensitive persistent lock must still exist. It does not identify
+        the former slot. A present, corrupt or unsafe marker is never repaired
+        here, and a missing lock requires separate registry-history review.
+        """
+        self._require_missing_recovery(self._selector())
+        target = self._review_stage(slot_id)
+        if not target.ready:
+            raise DataStoreError("Resolve protected profile review issues before recovery.")
+        self._require_missing_recovery(self._selector())
+        return MissingSelectionRecoveryPlan(target)
+
+    def recover_missing_selection(
+        self, plan: MissingSelectionRecoveryPlan, *, confirmed: bool,
+    ) -> None:
+        """Create only an absent marker, from a fresh explicitly confirmed review.
+
+        Do not infer the original slot, overwrite a marker, change a profile,
+        delete a lock, or automatically retry an uncertain publication.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed missing-selection recovery.")
+        if (
+            not isinstance(plan, MissingSelectionRecoveryPlan)
+            or not isinstance(plan.target, ProfileSelectionPlan)
+            or not plan.ready
+        ):
+            raise DataStoreError("Resolve protected profile review issues before recovery.")
+        target = plan.target
+        if self.review_missing_recovery(target.slot_id) != plan:
+            raise DataStoreError("Missing-selection recovery plan is stale; inspect again.")
+        selector = self._selector()
+        stage = self._stage(target.slot_id)
+        with stage._locked_verified_snapshot(
+            expected_revision=target.revision, expected_inventory=target.inventory
+        ) as snapshot:
+            if snapshot.profile_id != target.profile_id:
+                raise DataStoreError("Protected stage identity changed; inspect it again.")
+            self._require_missing_recovery(selector)
+            # Existing ciphertext-only no-clobber creation arbitrates competing
+            # recoveries, even if a marker appears after the absence check.
+            committed = selector.create({
+                "format": _FORMAT,
+                "slot_id": target.slot_id.hex,
+                "profile_id": target.profile_id.hex,
+            })
+            if selector.load() != committed:
+                raise DataStoreError("Recovery could not be verified; preserve it for review.")
+        self.open_selected()
+        if selector.load() != committed:
+            raise DataStoreError("Recovered selection changed while opening; inspect it again.")
 
     def _read_selection(
         self, selector: ProtectedStateStore,
