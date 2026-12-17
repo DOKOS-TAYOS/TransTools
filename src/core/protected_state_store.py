@@ -113,15 +113,16 @@ def _check_path(path: Path) -> None:
 
 
 @contextmanager
-def _exclusive_lock(path: Path) -> Iterator[None]:
+def _exclusive_lock(path: Path, *, create: bool = True) -> Iterator[None]:
     """Cooperative OS lock with bounded wait; lock file is never removed.
 
     File locks are released by the OS on process exit. Do not use existence of
-    the non-sensitive lock file as a lock, or delete it after release.
+    the non-sensitive lock file as a lock, or delete it after release. An
+    existing-only inspection must not create missing historical lock evidence.
     """
     _check_path(path)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), 0o600)
     except OSError as exc:
         raise DataStoreError("Protected profile lock could not be opened.") from exc
     locked = False
@@ -238,9 +239,9 @@ class ProtectedStateStore:
             raise DataStoreError("Protected state roundtrip was not lossless.")
         return snapshot, data
 
-    def load(self) -> ProtectedSnapshot:
-        """Load an authentic existing state without modifying its bytes."""
-        with _exclusive_lock(self.lock_path):
+    def load(self, *, existing_lock_only: bool = False) -> ProtectedSnapshot:
+        """Load authentic state; optionally refuse missing prior lock evidence."""
+        with _exclusive_lock(self.lock_path, create=not existing_lock_only):
             snapshot, _, _ = self._open(self._read())
             return snapshot
 

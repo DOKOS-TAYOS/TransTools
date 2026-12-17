@@ -46,6 +46,7 @@ from core.protected_profile_selection import (
     MissingSelectionRecoveryPlan,
     ProfileReselectionPlan,
     ProtectedProfileSelection,
+    SelectionCondition,
 )
 from core.protected_repository import ProtectedApplicationRepository
 from core.protected_state_store import ProtectedSnapshot, ProtectedStateStore
@@ -2092,3 +2093,125 @@ def test_corrupt_selection_competing_reviews_publish_one_marker(tmp_path: Path) 
     registry.open_selected()
     assert _profile_tree_bytes(root) == before
     _assert_source(source, expected)
+
+
+def _registry_bytes(root: Path) -> dict[Path, bytes | None]:
+    return {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
+
+
+def test_empty_registry_diagnosis_is_not_setup(tmp_path: Path) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    before = _registry_bytes(root)
+    assert registry.inspect_selection() is SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE
+    assert _registry_bytes(root) == before
+    # Setup is a separate explicit choice.
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(uuid4(), confirmed=False)
+    assert _registry_bytes(root) == before
+
+
+@pytest.mark.parametrize(
+    ("damage", "condition"),
+    [
+        ("healthy", SelectionCondition.AUTHENTICATED_MARKER),
+        ("missing", SelectionCondition.MISSING_WITH_LOCK),
+        ("missing-both", SelectionCondition.HISTORY_AMBIGUOUS),
+        ("missing-lock", SelectionCondition.HISTORY_AMBIGUOUS),
+        ("structural", SelectionCondition.STRUCTURAL_DAMAGE),
+        ("unknown", SelectionCondition.UNRECOGNIZED_FORMAT),
+        ("bad-tag", SelectionCondition.AUTHENTICATION_OR_KEY_FAILURE),
+        ("wrong-key", SelectionCondition.AUTHENTICATION_OR_KEY_FAILURE),
+        ("invalid-schema", SelectionCondition.AUTHENTICATED_INVALID_MARKER),
+        ("unsafe-lock", SelectionCondition.UNAVAILABLE),
+        ("unsafe-marker", SelectionCondition.UNAVAILABLE),
+        ("unsafe-root", SelectionCondition.UNAVAILABLE),
+    ],
+)
+def test_selection_diagnosis_preserves_exact_registry(
+    tmp_path: Path, damage: str, condition: SelectionCondition,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    if damage in {"missing", "missing-both", "unsafe-marker"}:
+        selector.path.unlink()
+        if damage == "unsafe-marker":
+            selector.path.mkdir()
+    if damage in {"missing-both", "missing-lock", "unsafe-lock"}:
+        selector.lock_path.unlink()
+        if damage == "unsafe-lock":
+            selector.lock_path.mkdir()
+    if damage == "structural":
+        _truncate_recognized_selector(selector)
+    elif damage == "unknown":
+        selector.path.write_bytes(b"TTPS\x02")
+    elif damage == "bad-tag":
+        raw = selector.path.read_bytes()
+        selector.path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    elif damage == "wrong-key":
+        registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    elif damage == "invalid-schema":
+        snapshot = selector.load()
+        selector.save({"format": "synthetic-unknown"}, expected_revision=snapshot.revision)
+    elif damage == "unsafe-root":
+        (root / "unexpected.json").write_bytes(b"synthetic")
+    before = _registry_bytes(root)
+    assert registry.inspect_selection() is condition
+    assert _registry_bytes(root) == before
+    if damage != "healthy":
+        with pytest.raises(DataStoreError):
+            registry.open_selected()
+        assert _registry_bytes(root) == before
+        with pytest.raises(DataStoreError):
+            if damage == "structural":
+                registry.review_missing_recovery(others[0])
+            else:
+                registry.review_corrupt_recovery(others[0])
+        assert _registry_bytes(root) == before
+    _assert_source(source, expected)
+
+
+def test_authenticated_marker_does_not_inspect_or_validate_stage(tmp_path: Path) -> None:
+    root, source, first, _, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    stage = registry._stage(first)
+    stage.path.write_bytes(b"synthetic-stage-damage")
+    before = _registry_bytes(root)
+    assert registry.inspect_selection() is SelectionCondition.AUTHENTICATED_MARKER
+    assert _registry_bytes(root) == before
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    assert _registry_bytes(root) == before
+    _assert_source(source, expected)
+
+
+def test_history_diagnosis_recognizes_evidence_without_slots_or_lock(tmp_path: Path) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    directory = root / RECOVERY_DIRECTORY
+    directory.mkdir()
+    raw = b"TTPS\x01"
+    (directory / (hashlib.sha256(raw).hexdigest() + ".ttstate")).write_bytes(raw)
+    registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    before = _registry_bytes(root)
+    assert registry.inspect_selection() is SelectionCondition.HISTORY_AMBIGUOUS
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(uuid4(), confirmed=True)
+    assert _registry_bytes(root) == before
+
+
+def test_existing_only_lock_does_not_recreate_missing_history(tmp_path: Path) -> None:
+    path = tmp_path / "profile.ttstate"
+    store = ProtectedStateStore(path, TestOnlyProtector())
+    store.create({"synthetic": True})
+    before = path.read_bytes()
+    store.lock_path.unlink()
+    with pytest.raises(DataStoreError):
+        store.load(existing_lock_only=True)
+    assert not store.lock_path.exists()
+    assert path.read_bytes() == before
