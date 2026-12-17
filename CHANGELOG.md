@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Password-protected portable full-profile backups with authenticated encryption and fixed scrypt parameters, masked password confirmation, authenticated restore and explicit legacy-folder import. Local active profile encryption remains a separate requirement.
+
 ### Changed
 
 - Disable audio retention and persistent diagnostic logs by default for new configurations. Preserve explicitly configured values, including an empty `LOG_FILE` when saving settings.

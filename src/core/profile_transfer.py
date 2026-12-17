@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
@@ -11,6 +13,7 @@ from uuid import uuid4
 
 from config.paths import get_legacy_output_dir, get_output_dir
 from core.privacy import VoicePrivacyService
+from core.protected_backup import make_archive, read_archive, stage_archive
 from utils import DataStoreError, get_logger
 
 logger = get_logger(__name__)
@@ -101,6 +104,67 @@ def import_user_profile(import_dir: Path, target_dir: Path | None = None) -> Non
     except Exception as exc:
         logger.exception("Profile import failed: %s", exc)
         raise DataStoreError(f"No se pudo importar el perfil: {exc}") from exc
+
+
+def export_protected_profile(
+    export_root: Path,
+    password: str,
+    source_dir: Path | None = None,
+    now: datetime | None = None,
+) -> Path:
+    """Create a password-protected backup without writing a clear export."""
+    source = (source_dir or get_output_dir()).expanduser().resolve()
+    missing = _missing_required_files(source)
+    if missing:
+        raise DataStoreError(_missing_files_message(missing))
+    destination = export_root.expanduser().resolve()
+    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    path = destination / f"transtools_backup_{timestamp}.ttbackup"
+    created = False
+    try:
+        _validate_import_bundle(source)
+        encrypted = make_archive(source, password)
+        destination.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encrypted)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except DataStoreError:
+        raise
+    except Exception as exc:
+        if created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                raise DataStoreError(
+                    "No se pudo terminar ni retirar el archivo cifrado incompleto."
+                ) from exc
+        raise DataStoreError("No se pudo crear la copia protegida.") from exc
+    return path
+
+
+def import_protected_profile(
+    backup_path: Path,
+    password: str,
+    target_dir: Path | None = None,
+) -> None:
+    """Authenticate a portable backup, then restore through the existing rollback."""
+    destination = (target_dir or get_output_dir()).expanduser().resolve()
+    try:
+        contents = read_archive(backup_path.expanduser(), password)
+        destination.mkdir(parents=True, exist_ok=True)
+
+        def prepare(staged_root: Path) -> None:
+            stage_archive(contents, staged_root)
+            _validate_import_bundle(staged_root)
+
+        _restore_profile_transactionally(destination, prepare)
+    except DataStoreError:
+        raise
+    except Exception as exc:
+        raise DataStoreError("No se pudo restaurar la copia protegida.") from exc
 
 
 def delete_user_profile(
@@ -202,6 +266,16 @@ def _validate_voice_history_tokens(
 
 def _import_user_profile_transactionally(source: Path, destination: Path) -> None:
     """Import a profile bundle with rollback if any managed replacement fails."""
+    _restore_profile_transactionally(
+        destination, lambda staged_root: _stage_import_bundle(source, staged_root)
+    )
+
+
+def _restore_profile_transactionally(
+    destination: Path,
+    prepare: Callable[[Path], None],
+) -> None:
+    """Prepare and validate the staged profile before moving existing data."""
     staged_root = (destination.parent / f".transtools_import_staged_{uuid4().hex}").resolve()
     backup_root = (destination.parent / f".transtools_import_backup_{uuid4().hex}").resolve()
     backed_up_items: list[ManagedEntry] = []
@@ -209,7 +283,7 @@ def _import_user_profile_transactionally(source: Path, destination: Path) -> Non
     cleanup_transaction_root = True
 
     try:
-        _stage_import_bundle(source, staged_root)
+        prepare(staged_root)
         _backup_existing_profile(
             destination=destination,
             backup_root=backup_root,

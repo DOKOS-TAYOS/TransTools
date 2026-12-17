@@ -21,7 +21,12 @@ from typing import Any, cast
 from config import UI_STYLE, get_current_env_values, write_env_file
 from config.env import get_env_from_schema
 from config.theme import prepare_ttk_window
-from core.profile_transfer import delete_user_profile, export_user_profile, import_user_profile
+from core.profile_transfer import (
+    delete_user_profile,
+    export_protected_profile,
+    import_protected_profile,
+    import_user_profile,
+)
 from frontend.input_widgets import create_combobox, create_entry, create_spinbox
 from frontend.window_utils import get_scroll_friendly_screen_height_cap, place_window_centered
 from i18n import t
@@ -115,8 +120,13 @@ def _ask_yes_no(title: str, message: str, parent: Tk | Toplevel | None) -> bool:
     return bool(messagebox.askyesno(title, message, parent=parent))
 
 
+def _ask_backup_password(parent: Tk | Toplevel | None, key: str) -> str | None:
+    """Request a masked backup password without persisting it."""
+    return simpledialog.askstring(t("menu.config"), t(key), show="*", parent=parent)
+
+
 def run_profile_export_flow(parent: Tk | Toplevel | None) -> None:
-    """Run the full export flow for the local profile dataset."""
+    """Export a password-protected full-profile backup."""
     selected = filedialog.askdirectory(
         parent=parent,
         title=t("config.profile_transfer.export_choose_dir"),
@@ -124,26 +134,52 @@ def run_profile_export_flow(parent: Tk | Toplevel | None) -> None:
     )
     if not selected:
         return
+    password = _ask_backup_password(parent, "config.profile_transfer.password_new")
+    if password is None:
+        return
+    if len(password) < 12:
+        _show_error(t("error.generic"), t("config.profile_transfer.password_short"), parent)
+        return
+    repeated = _ask_backup_password(parent, "config.profile_transfer.password_repeat")
+    if repeated is None:
+        return
+    if repeated != password:
+        _show_error(t("error.generic"), t("config.profile_transfer.password_mismatch"), parent)
+        return
     try:
-        export_dir = export_user_profile(export_root=Path(selected))
+        backup = export_protected_profile(export_root=Path(selected), password=password)
     except DataStoreError as exc:
         _show_error(t("error.generic"), str(exc), parent=parent)
         return
 
     _show_info(
         t("menu.config"),
-        t("config.profile_transfer.export_success", path=str(export_dir)),
+        t("config.profile_transfer.export_success", path=str(backup)),
         parent=parent,
     )
 
 
 def run_profile_import_flow(parent: Tk | Toplevel | None) -> bool:
-    """Run the full import flow and report whether the app should restart."""
-    selected = filedialog.askdirectory(
+    """Restore a protected backup or explicitly selected legacy folder."""
+    protected = messagebox.askyesnocancel(
+        t("menu.config"),
+        t("config.profile_transfer.import_format"),
         parent=parent,
-        title=t("config.profile_transfer.import_choose_dir"),
-        mustexist=True,
     )
+    if protected is None:
+        return False
+    if protected:
+        selected = filedialog.askopenfilename(
+            parent=parent,
+            title=t("config.profile_transfer.import_choose_file"),
+            filetypes=[("TransTools", "*.ttbackup")],
+        )
+    else:
+        selected = filedialog.askdirectory(
+            parent=parent,
+            title=t("config.profile_transfer.import_choose_dir"),
+            mustexist=True,
+        )
     if not selected:
         return False
 
@@ -156,7 +192,13 @@ def run_profile_import_flow(parent: Tk | Toplevel | None) -> bool:
         return False
 
     try:
-        import_user_profile(import_dir=Path(selected))
+        if protected:
+            password = _ask_backup_password(parent, "config.profile_transfer.password_import")
+            if password is None:
+                return False
+            import_protected_profile(backup_path=Path(selected), password=password)
+        else:
+            import_user_profile(import_dir=Path(selected))
     except DataStoreError as exc:
         _show_error(t("error.generic"), str(exc), parent=parent)
         return False
