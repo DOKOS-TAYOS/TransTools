@@ -10,6 +10,7 @@ from datetime import date
 from io import BytesIO
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
@@ -39,10 +40,11 @@ from core.protected_profile_backup import (
 from core.protected_profile_selection import (
     SELECTION_FILE,
     SLOTS_DIRECTORY,
+    ProfileReselectionPlan,
     ProtectedProfileSelection,
 )
 from core.protected_repository import ProtectedApplicationRepository
-from core.protected_state_store import ProtectedStateStore
+from core.protected_state_store import ProtectedSnapshot, ProtectedStateStore
 from core.service import AppService
 from core.types import VoiceAnalysisResult
 from frontend.ui_dialogs import recording_dialog
@@ -1562,3 +1564,176 @@ def test_concurrent_fresh_stage_same_slot_never_overwrites(tmp_path: Path) -> No
     assert {path.name for path in slots.iterdir()} == {slot.hex}
     assert registry.review_initial(slot).ready
     assert not (root / SELECTION_FILE).exists()
+
+
+def _reselection_fixture(
+    tmp_path: Path, *, alternatives: int = 1,
+) -> tuple[Path, Path, UUID, list[UUID], TestOnlyProtector, dict[str, bytes]]:
+    root, source, first, protector, expected = _selection_fixture(tmp_path)
+    others = [uuid4() for _ in range(alternatives)]
+    for slot in others:
+        stage_closed_legacy_profile(source, root / SLOTS_DIRECTORY / slot.hex, protector)
+    registry = ProtectedProfileSelection(root, protector)
+    registry.select_initial(registry.review_initial(first), confirmed=True)
+    return root, source, first, others, protector, expected
+
+
+def _profile_tree_bytes(root: Path) -> dict[Path, bytes]:
+    slots = root / SLOTS_DIRECTORY
+    return {p.relative_to(slots): p.read_bytes() for p in slots.rglob("*") if p.is_file()}
+
+
+def test_explicit_reselection_and_reviewed_return(tmp_path: Path) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    second = others[0]
+    target = ProtectedApplicationRepository(
+        ProtectedStateStore(root / SLOTS_DIRECTORY / second.hex / "profile.ttstate", protector)
+    )
+    state = target.load()
+    state["profile"]["first_name"] = "synthetic-other-profile"
+    target.save(state)
+    marker = ProtectedStateStore(root / SELECTION_FILE, protector)
+    initial = marker.load()
+    before = _profile_tree_bytes(root)
+    plan = registry.review_reselection(second)
+    assert plan.ready and plan.current.slot_id == first and plan.target.slot_id == second
+    assert marker.load() == initial
+    with pytest.raises(DataStoreError):
+        registry.reselect(plan, confirmed=False)
+    assert marker.load() == initial
+    registry.reselect(plan, confirmed=True)
+    switched = marker.load()
+    assert switched.profile_id == initial.profile_id
+    assert switched.revision != initial.revision
+    assert switched.state["slot_id"] == second.hex
+    assert registry.open_selected().load()["profile"]["first_name"] == "synthetic-other-profile"
+    assert _profile_tree_bytes(root) == before
+    reverse = registry.review_reselection(first)
+    registry.reselect(reverse, confirmed=True)
+    assert marker.load().state == initial.state
+    assert marker.load().revision != initial.revision
+    assert registry.open_selected().load()["profile"]["first_name"] != "synthetic-other-profile"
+    with pytest.raises(DataStoreError):
+        registry.reselect(plan, confirmed=True)
+    assert _profile_tree_bytes(root) == before
+    assert not list(root.rglob("*.wav"))
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("role", ["current", "target"])
+@pytest.mark.parametrize("change", ["state", "inventory", "damaged"])
+def test_reselection_rejects_stale_stage(
+    tmp_path: Path, role: str, change: str,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_reselection(others[0])
+    reviewed = plan.current if role == "current" else plan.target
+    store = ProtectedStateStore(
+        root / SLOTS_DIRECTORY / reviewed.slot_id.hex / "profile.ttstate", protector
+    )
+    snapshot = store.load()
+    if change == "state":
+        store.save(snapshot.state, expected_revision=snapshot.revision)
+    elif change == "inventory":
+        store.write_audio(uuid4(), _synthetic_wav(), expected_revision=snapshot.revision)
+    else:
+        store.path.write_bytes(b"synthetic-damaged")
+    marker = root / SELECTION_FILE
+    before = marker.read_bytes()
+    stage_bytes = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.reselect(plan, confirmed=True)
+    assert marker.read_bytes() == before
+    assert _profile_tree_bytes(root) == stage_bytes
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "identity", "revision"])
+def test_reselection_never_repairs_selector(tmp_path: Path, damage: str) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_reselection(others[0])
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    if damage == "missing":
+        selector.path.unlink()
+    elif damage == "corrupt":
+        selector.path.write_bytes(b"synthetic-damaged")
+    else:
+        snapshot = selector.load()
+        value = snapshot.state.copy()
+        if damage == "identity":
+            value["profile_id"] = uuid4().hex
+        selector.save(value, expected_revision=snapshot.revision)
+    before = selector.path.read_bytes() if selector.path.exists() else None
+    with pytest.raises(DataStoreError):
+        registry.reselect(plan, confirmed=True)
+    if damage != "revision":
+        with pytest.raises(DataStoreError):
+            registry.review_reselection(others[0])
+    else:
+        assert registry.review_reselection(others[0]) != plan
+    with pytest.raises(DataStoreError):
+        registry.review_reselection(first)
+    assert (selector.path.read_bytes() if selector.path.exists() else None) == before
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_reselection_uncertain_publication_never_automatically_reverts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool,
+) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    plan = registry.review_reselection(others[0])
+    before = _profile_tree_bytes(root)
+    original = ProtectedStateStore.save
+
+    def fail(
+        self: ProtectedStateStore, state: dict[str, Any], *, expected_revision: str,
+    ) -> ProtectedSnapshot:
+        if self.path.name != SELECTION_FILE:
+            return original(self, state, expected_revision=expected_revision)
+        if after_publish:
+            original(self, state, expected_revision=expected_revision)
+        raise DataStoreError("Synthetic switch publication failure.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ProtectedStateStore, "save", fail)
+        with pytest.raises(DataStoreError):
+            registry.reselect(plan, confirmed=True)
+    marker = ProtectedStateStore(root / SELECTION_FILE, protector).load()
+    assert marker.state["slot_id"] == (others[0] if after_publish else first).hex
+    registry.open_selected()
+    assert _profile_tree_bytes(root) == before
+    _assert_source(source, expected)
+
+
+def test_reselection_competing_switches_have_one_winner(tmp_path: Path) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(
+        tmp_path, alternatives=2,
+    )
+    registry = ProtectedProfileSelection(root, protector)
+    plans = [registry.review_reselection(slot) for slot in others]
+    before = _profile_tree_bytes(root)
+    barrier = Barrier(2)
+
+    def attempt(plan: ProfileReselectionPlan) -> bool:
+        barrier.wait(timeout=10)
+        try:
+            registry.reselect(plan, confirmed=True)
+            return True
+        except DataStoreError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, plans))
+    assert results.count(True) == 1
+    marker = ProtectedStateStore(root / SELECTION_FILE, protector).load()
+    winner = plans[results.index(True)]
+    assert marker.state["slot_id"] == winner.target.slot_id.hex
+    assert marker.state["profile_id"] == winner.target.profile_id.hex
+    registry.open_selected()
+    assert _profile_tree_bytes(root) == before
+    _assert_source(source, expected)
