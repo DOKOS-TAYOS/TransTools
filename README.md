@@ -144,8 +144,8 @@ Desde `Configuracion` se pueden cambiar:
 
 Tambien permite:
 
-- exportar el perfil local completo
-- importar un perfil exportado
+- crear una copia completa protegida con una contraseña de al menos 12 caracteres (`.ttbackup`)
+- restaurar una copia protegida o, de forma explícita, una carpeta de exportación antigua
 - borrar el perfil local completo
 
 El borrado completo pide escribir `BORRAR` como confirmacion explicita. Elimina tambien el historial local heredado que podria restaurarse al iniciar la app. Las copias exportadas, los archivos compartidos y otros archivos ajenos al perfil no se eliminan automaticamente. Si el borrado de archivos gestionados falla, se informa del error.
@@ -161,7 +161,7 @@ Este es uno de los puntos mas importantes del proyecto.
 - La vista diaria y el CSV no exponen tono detallado.
 - Las tendencias semanales de voz solo se muestran si esa semana tiene muestras en al menos dos dias distintos.
 
-La exportacion e importacion de perfil no solo mueven los JSON: tambien incluyen la clave local de cifrado para que los registros antiguos sigan siendo legibles en la misma instalacion importada.
+La copia protegida cifra y autentica conjuntamente los JSON, la clave de voz y los audios guardados mediante AES-256-GCM y scrypt. Las copias anteriores en carpetas no están cifradas como conjunto; conserva la contraseña por separado y no compartas esas carpetas. Desde Configuración, selecciona Copia protegida, elige una carpeta y confirma la contraseña. Para restaurar, selecciona Restaurar perfil, elige el formato y confirma el reemplazo: una contraseña incorrecta o una copia alterada no reemplaza el perfil actual. El formato v1 admite un máximo de 128 MiB de datos y hasta 4000 archivos, con nombres de audio portables en la carpeta `audio/`. Si supera esos límites, informa del error sin crear una copia parcial. No se crea un ZIP sin cifrar durante la exportación; la restauración usa el área local de transacción ya existente. Los ficheros locales activos todavía no están cifrados íntegramente, y la protección no puede evitar el acceso con la contraseña, ni garantiza borrado seguro de copias antiguas o áreas temporales de recuperación.
 
 ## Donde se guardan los datos
 

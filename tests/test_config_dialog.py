@@ -141,7 +141,8 @@ def test_run_profile_export_flow_uses_selected_folder_and_reports_success(monkey
         lambda **kwargs: "C:/chosen",
     )
 
-    def _fake_export_user_profile(export_root: Path) -> Path:
+    def _fake_export_user_profile(export_root: Path, password: str) -> Path:
+        assert password == "synthetic-password"
         nonlocal captured_path
         captured_path = export_root
         return export_root / "bundle"
@@ -151,11 +152,15 @@ def test_run_profile_export_flow_uses_selected_folder_and_reports_success(monkey
         captured_message = (title, message)
 
     monkeypatch.setattr(
-        "frontend.ui_dialogs.config_dialog.export_user_profile",
+        "frontend.ui_dialogs.config_dialog.export_protected_profile",
         _fake_export_user_profile,
     )
     monkeypatch.setattr("frontend.ui_dialogs.config_dialog.messagebox.showinfo", _fake_showinfo)
 
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.simpledialog.askstring",
+        lambda *args, **kwargs: "synthetic-password",
+    )
     run_profile_export_flow(parent=None)
 
     assert captured_path == Path("C:/chosen")
@@ -168,6 +173,10 @@ def test_run_profile_import_flow_confirms_and_requests_restart(monkeypatch) -> N
     captured_path: Path | None = None
     captured_message: tuple[str, str] | None = None
 
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.askyesnocancel",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "frontend.ui_dialogs.config_dialog.filedialog.askdirectory",
         lambda **kwargs: "C:/incoming",
@@ -202,6 +211,10 @@ def test_run_profile_import_flow_stops_when_user_cancels_confirmation(monkeypatc
     """Import should not run when the replacement confirmation is rejected."""
     called = {"imported": False}
 
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.askyesnocancel",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "frontend.ui_dialogs.config_dialog.filedialog.askdirectory",
         lambda **kwargs: "C:/incoming",
@@ -294,3 +307,63 @@ def test_run_profile_delete_flow_stops_when_written_confirmation_is_wrong(
 
     assert restart_required is False
     assert called["deleted"] is False
+
+
+def test_protected_import_flow_uses_file_and_password(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.askyesnocancel",
+        lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.askyesno",
+        lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.filedialog.askopenfilename",
+        lambda **kwargs: "C:/backup.ttbackup",
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.simpledialog.askstring",
+        lambda *args, **kwargs: "synthetic-password",
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.import_protected_profile",
+        lambda **kwargs: captured.update(kwargs),
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.showinfo",
+        lambda *args, **kwargs: None,
+    )
+    assert run_profile_import_flow(parent=None)
+    assert captured == {
+        "backup_path": Path("C:/backup.ttbackup"),
+        "password": "synthetic-password",
+    }
+
+
+def test_protected_export_rejects_mismatched_passwords(monkeypatch) -> None:
+    passwords = iter(("synthetic-password-one", "synthetic-password-two"))
+    errors: list[str] = []
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.filedialog.askdirectory",
+        lambda **kwargs: "C:/chosen",
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.simpledialog.askstring",
+        lambda *args, **kwargs: next(passwords),
+    )
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.messagebox.showerror",
+        lambda title, message, **kwargs: errors.append(message),
+    )
+
+    def unexpected_export(**kwargs: object) -> Path:
+        raise AssertionError("Mismatched passwords must not be used")
+
+    monkeypatch.setattr(
+        "frontend.ui_dialogs.config_dialog.export_protected_profile",
+        unexpected_export,
+    )
+    run_profile_export_flow(parent=None)
+    assert errors
