@@ -44,7 +44,7 @@ def _read_file(path: Path, limit: int) -> bytes:
 def _snapshot(source: Path) -> dict[str, bytes]:
     if source.is_symlink() or source.is_junction() or not source.is_dir():
         raise DataStoreError("Legacy profile directory is not available.")
-    items = list(_REQUIRED)
+    items: list[str] = list(_REQUIRED)
     if _exists(source / _LEGACY):
         items.append(_LEGACY)
     audio = source / "audio"
