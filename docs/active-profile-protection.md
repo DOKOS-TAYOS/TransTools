@@ -84,6 +84,26 @@ Synthetic tests exercise missing marker with multiple slots, explicit choice and
 
 Structurally intact markers with failed decryption, malformed authenticated selector contents, unknown versions and ambiguous missing registry history require separate policy and review. No startup or GUI changes, no automatic new profile and no claim that the active profile is protected.
 
+## Explicit registry history and marker diagnosis (not activation)
+
+`inspect_selection` returns only a `SelectionCondition` code; it does not enumerate slots, return identifiers, paths, raw bytes or keys, or open any staged profile. It uses an existing safe regular selector lock without creating a missing lock file, checks the bounded outer marker, and authenticates/decrypts only its selection envelope. All writers must be closed. An unavailable or locked registry gives an unavailable/unsafe observation rather than retrying, selecting or creating data. The diagnostics are observations, not proof of historical events, approval of recovery, or guarantee that the selected stage is ready.
+
+| Observation | Permitted next decision (never automatic) |
+| --- | --- |
+| Empty registry without visible history evidence | A separately confirmed, deliberate new setup is possible; emptiness alone does not prove that no files were lost. |
+| Marker absent with safe existing lock | Use the separate reviewed missing-selection recovery; no inference of prior slot. |
+| Both selector and lock absent, but slots or evidence present; or marker present without lock | History ambiguous. Preserve the registry and stop startup. Do not select or create based on directory existence or absence. An ordinary first-selection plan must originate in a separately controlled staging flow, not this observation. |
+| Recognized version-1 structural damage with safe lock | Offer reviewed structural-damage recovery, with separate consent and exact current evidence. |
+| Unrecognized marker format | Preserve bytes, identify compatible version/provenance independently; do not overwrite or infer corruption. |
+| Structurally intact but authentication or key failure | Preserve entire registry and backups, distinguish neither lost key nor damage from this observation. Check the original authorized Windows user and backup availability, never generate a replacement key for the old data, brute-force the key or fall back to plaintext. |
+| Authenticated but invalid marker | Stop and preserve evidence. Review schema/format and source independently; no automatic recovery of identity. |
+| Authenticated recognized marker | Marker only. Normal `open_selected` must still authenticate the exact named stage, compare its stable identity, inventory and readiness; never choose an alternative slot. |
+| Unavailable or unsafe | Stop, preserve and inspect access/lock/path conditions; no silent repair. |
+
+Opening/reviewing an existing selector now also requires its existing lock, including the final selector rereads. Missing lock history must not be manufactured by a read. This is a cooperative-writer contract; access metadata may change and hostile same-account edits are outside the guarantee.
+
+If the original key genuinely cannot be recovered, an independently authenticated portable backup is the supported recovery input. The existing `restore_to_new_stage` can restore a verified v1/v2 archive with a new explicitly provided local protector into a separate absent stage. For ambiguous history or inaccessible old registry, use a deliberately separate new registry and a fresh explicit first-selection process only after independent verification and consent. Do not overwrite or automatically remove the inaccessible registry, its lock, evidence, data/key or backup. Without a valid backup or surviving key, report that protected data might not be recoverable; no promise of recovery. The UI workflow, discovery/location of the new registry and any eventual deletion are separate unfinished work. No default startup, profile activation or UI behavior changes.
+
 ## Delivery order
 
 1. Land isolated AES-GCM and DPAPI primitives with synthetic CI; do not activate them in the current repository.

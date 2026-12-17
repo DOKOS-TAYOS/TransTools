@@ -14,10 +14,12 @@ import os
 import re
 from contextlib import ExitStack
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from uuid import UUID
 
 from core import protected_state_store
+from core.active_profile_crypto import open_profile_data
 from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX, stage_fresh_profile
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_repository import (
@@ -42,6 +44,20 @@ _REGISTRY_ENTRIES = {
     SELECTION_FILE, SELECTION_FILE + ".lock", SLOTS_DIRECTORY, RECOVERY_DIRECTORY,
 }
 _EVIDENCE_NAME = re.compile(r"[0-9a-f]{64}\.ttstate")
+
+
+class SelectionCondition(StrEnum):
+    """Marker-only observation, never permission to select or modify a profile."""
+
+    EMPTY_WITHOUT_HISTORY_EVIDENCE = "empty-without-history-evidence"
+    HISTORY_AMBIGUOUS = "history-ambiguous"
+    MISSING_WITH_LOCK = "missing-with-lock"
+    STRUCTURAL_DAMAGE = "recognized-structural-damage"
+    UNRECOGNIZED_FORMAT = "unrecognized-format"
+    AUTHENTICATION_OR_KEY_FAILURE = "authentication-or-key-failure"
+    AUTHENTICATED_INVALID_MARKER = "authenticated-invalid-marker"
+    AUTHENTICATED_MARKER = "authenticated-marker"
+    UNAVAILABLE = "unavailable-or-unsafe"
 
 
 @dataclass(frozen=True)
@@ -161,6 +177,51 @@ class ProtectedProfileSelection:
 
     def _selector(self) -> ProtectedStateStore:
         return ProtectedStateStore(self._root() / SELECTION_FILE, self._protector)
+
+    def inspect_selection(self) -> SelectionCondition:
+        """Inspect marker and history evidence only, without creating any files.
+
+        Neither the empty-directory observation nor authenticated marker implies
+        the former slot is known, or that a profile is complete and ready.
+        Never use this observation as a recovery authorization. Close all writers.
+        """
+        try:
+            selector = self._selector()
+            protected_state_store._check_path(selector.path)
+            protected_state_store._check_path(selector.lock_path)
+            if not selector.lock_path.exists():
+                if (
+                    selector.path.exists()
+                    or (selector.path.parent / RECOVERY_DIRECTORY).exists()
+                    or any((selector.path.parent / SLOTS_DIRECTORY).iterdir())
+                ):
+                    return SelectionCondition.HISTORY_AMBIGUOUS
+                return SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE
+            with protected_state_store._exclusive_lock(selector.lock_path, create=False):
+                protected_state_store._check_path(selector.path)
+                if not selector.path.exists():
+                    return SelectionCondition.MISSING_WITH_LOCK
+                raw = selector._read()
+                if not raw.startswith(protected_state_store._MAGIC):
+                    return SelectionCondition.UNRECOGNIZED_FORMAT
+                try:
+                    identity, wrapped, envelope = protected_state_store._split(raw)
+                except DataStoreError:
+                    return SelectionCondition.STRUCTURAL_DAMAGE
+                try:
+                    key = self._protector.unwrap(wrapped)
+                    plain = open_profile_data(key, envelope, purpose="state", object_id=identity)
+                except DataStoreError:
+                    # Do not distinguish a lost/wrong key from ciphertext damage.
+                    return SelectionCondition.AUTHENTICATION_OR_KEY_FAILURE
+                try:
+                    value = protected_state_store._deserialize(plain)
+                    self._selection_ids(value)
+                except DataStoreError:
+                    return SelectionCondition.AUTHENTICATED_INVALID_MARKER
+                return SelectionCondition.AUTHENTICATED_MARKER
+        except (DataStoreError, OSError):
+            return SelectionCondition.UNAVAILABLE
 
     def _stage(self, slot_id: UUID) -> ProtectedStateStore:
         if not isinstance(slot_id, UUID):
@@ -311,7 +372,7 @@ class ProtectedProfileSelection:
             if snapshot.profile_id != plan.profile_id:
                 raise DataStoreError("Protected stage identity changed; inspect it again.")
             committed = selector.create(state)
-            if selector.load() != committed:
+            if selector.load(existing_lock_only=True) != committed:
                 raise DataStoreError("Selection could not be verified; preserve it for recovery.")
         self.open_selected()
         # If publication was ambiguous or the post-check fails, never delete an
@@ -365,10 +426,10 @@ class ProtectedProfileSelection:
                 "slot_id": target.slot_id.hex,
                 "profile_id": target.profile_id.hex,
             })
-            if selector.load() != committed:
+            if selector.load(existing_lock_only=True) != committed:
                 raise DataStoreError("Recovery could not be verified; preserve it for review.")
         self.open_selected()
-        if selector.load() != committed:
+        if selector.load(existing_lock_only=True) != committed:
             raise DataStoreError("Recovered selection changed while opening; inspect it again.")
 
     @classmethod
@@ -392,12 +453,12 @@ class ProtectedProfileSelection:
         selector = self._selector()
         # Do not create a missing lock during review.
         self._malformed_marker(selector)
-        with protected_state_store._exclusive_lock(selector.lock_path):
+        with protected_state_store._exclusive_lock(selector.lock_path, create=False):
             raw = self._malformed_marker(selector)
         target = self._review_stage(slot_id)
         if not target.ready:
             raise DataStoreError("Resolve protected profile review issues before recovery.")
-        with protected_state_store._exclusive_lock(selector.lock_path):
+        with protected_state_store._exclusive_lock(selector.lock_path, create=False):
             if self._malformed_marker(selector) != raw:
                 raise DataStoreError("Damaged selection changed; inspect it again.")
         return CorruptSelectionRecoveryPlan(
@@ -426,7 +487,7 @@ class ProtectedProfileSelection:
         ) as snapshot:
             if snapshot.profile_id != target.profile_id:
                 raise DataStoreError("Protected stage identity changed; inspect it again.")
-            with protected_state_store._exclusive_lock(selector.lock_path):
+            with protected_state_store._exclusive_lock(selector.lock_path, create=False):
                 raw = self._malformed_marker(selector)
                 if len(raw) != plan.marker_size or hashlib.sha256(raw).hexdigest() != (
                     plan.marker_sha256
@@ -461,18 +522,22 @@ class ProtectedProfileSelection:
                 if selector._open(selector._read())[0] != committed:
                     raise DataStoreError("Recovery could not be verified; preserve for review.")
         self.open_selected()
-        if selector.load() != committed:
+        if selector.load(existing_lock_only=True) != committed:
             raise DataStoreError("Recovered selection changed while opening; inspect it again.")
+
+    @staticmethod
+    def _selection_ids(value: dict[str, object]) -> tuple[UUID, UUID]:
+        if set(value) != {"format", "slot_id", "profile_id"} or value["format"] != _FORMAT:
+            raise DataStoreError("Unknown protected selection format; review recovery.")
+        return _parse_id(value["slot_id"]), _parse_id(value["profile_id"])
 
     def _read_selection(
         self, selector: ProtectedStateStore,
     ) -> tuple[ProtectedSnapshot, UUID, UUID]:
         self._require_present(selector)
-        selected = selector.load()
-        value = selected.state
-        if set(value) != {"format", "slot_id", "profile_id"} or value["format"] != _FORMAT:
-            raise DataStoreError("Unknown protected selection format; review recovery.")
-        return selected, _parse_id(value["slot_id"]), _parse_id(value["profile_id"])
+        selected = selector.load(existing_lock_only=True)
+        slot_id, profile_id = self._selection_ids(selected.state)
+        return selected, slot_id, profile_id
 
     def review_reselection(self, slot_id: UUID) -> ProfileReselectionPlan:
         """Review a deliberate switch from a healthy selection to another slot.
@@ -492,7 +557,7 @@ class ProtectedProfileSelection:
         )
         if current.profile_id != current_profile or not plan.ready:
             raise DataStoreError("Resolve protected profile review issues before switching.")
-        if selector.load() != selected:
+        if selector.load(existing_lock_only=True) != selected:
             raise DataStoreError("Protected selection changed; inspect it again.")
         return plan
 
@@ -544,10 +609,10 @@ class ProtectedProfileSelection:
                 },
                 expected_revision=plan.selector_revision,
             )
-            if selector.load() != committed:
+            if selector.load(existing_lock_only=True) != committed:
                 raise DataStoreError("Switch could not be verified; preserve it for review.")
         self.open_selected()
-        if selector.load() != committed:
+        if selector.load(existing_lock_only=True) != committed:
             raise DataStoreError("Protected selection changed while opening; inspect it again.")
 
     def open_selected(self) -> ProtectedApplicationRepository:
@@ -567,7 +632,7 @@ class ProtectedProfileSelection:
         final = store.load()
         if (
             final.profile_id != profile_id or final.revision != plan.revision
-            or selector.load() != selected
+            or selector.load(existing_lock_only=True) != selected
         ):
             raise DataStoreError("Protected selection or stage changed while opening; retry.")
         return repository
