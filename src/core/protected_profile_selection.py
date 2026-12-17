@@ -1,13 +1,15 @@
-"""Explicit first selection of a verified protected profile, not default startup.
+"""Explicit selection and reselection of verified profiles, not default startup.
 
 A dedicated caller-selected registry has opaque UUID slots and one independently
 protected selection record. No absolute source path, plaintext profile data,
-automatic selection of an existing slot, replacement, deletion or fallback.
+automatic selection of an existing slot, replacement of profile data, deletion
+or fallback.
 All writers must be closed during review and selection.
 """
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -19,7 +21,12 @@ from core.protected_repository import (
     validate_application_documents,
     validate_recorded_wav,
 )
-from core.protected_state_store import AudioObjectInfo, ProfileKeyProtector, ProtectedStateStore
+from core.protected_state_store import (
+    AudioObjectInfo,
+    ProfileKeyProtector,
+    ProtectedSnapshot,
+    ProtectedStateStore,
+)
 from utils import DataStoreError
 
 SELECTION_FILE = "active.ttstate"
@@ -43,6 +50,25 @@ class ProfileSelectionPlan:
     @property
     def ready(self) -> bool:
         return self.unresolved_references == 0 and self.invalid_recordings == 0
+
+
+@dataclass(frozen=True)
+class ProfileReselectionPlan:
+    """Review of the exact old selector and both complete profile stages."""
+
+    selector_id: UUID
+    selector_revision: str
+    current: ProfileSelectionPlan
+    target: ProfileSelectionPlan
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.current.ready
+            and self.target.ready
+            and self.current.slot_id != self.target.slot_id
+            and self.current.profile_id != self.target.profile_id
+        )
 
 
 def _safe_directory(path: Path) -> Path:
@@ -227,6 +253,92 @@ class ProtectedProfileSelection:
         # If publication was ambiguous or the post-check fails, never delete an
         # existing authenticated selection or choose another slot automatically.
 
+    def _read_selection(
+        self, selector: ProtectedStateStore,
+    ) -> tuple[ProtectedSnapshot, UUID, UUID]:
+        self._require_present(selector)
+        selected = selector.load()
+        value = selected.state
+        if set(value) != {"format", "slot_id", "profile_id"} or value["format"] != _FORMAT:
+            raise DataStoreError("Unknown protected selection format; review recovery.")
+        return selected, _parse_id(value["slot_id"]), _parse_id(value["profile_id"])
+
+    def review_reselection(self, slot_id: UUID) -> ProfileReselectionPlan:
+        """Review a deliberate switch from a healthy selection to another slot.
+
+        No implicit rollback, slot discovery or recovery from a damaged selector.
+        All writers must be closed; both stages and the selector are rechecked
+        before the separate confirmed commit.
+        """
+        selector = self._selector()
+        selected, current_slot, current_profile = self._read_selection(selector)
+        if not isinstance(slot_id, UUID) or slot_id == current_slot:
+            raise DataStoreError("Choose a different explicit protected slot.")
+        current = self._review_stage(current_slot)
+        target = self._review_stage(slot_id)
+        plan = ProfileReselectionPlan(
+            selected.profile_id, selected.revision, current, target,
+        )
+        if current.profile_id != current_profile or not plan.ready:
+            raise DataStoreError("Resolve protected profile review issues before switching.")
+        if selector.load() != selected:
+            raise DataStoreError("Protected selection changed; inspect it again.")
+        return plan
+
+    def reselect(self, plan: ProfileReselectionPlan, *, confirmed: bool) -> None:
+        """CAS-switch only the selector; preserve both profile trees.
+
+        A return to a previous slot requires a new review and confirmation.
+        Missing, corrupt or unready current selections are recovery conditions.
+        Uncertain publication is never followed by an automatic retry or rollback.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed protected profile switch.")
+        if (
+            not isinstance(plan, ProfileReselectionPlan)
+            or not isinstance(plan.current, ProfileSelectionPlan)
+            or not isinstance(plan.target, ProfileSelectionPlan)
+            or not plan.ready
+        ):
+            raise DataStoreError("Resolve protected profile review issues before switching.")
+        if self.review_reselection(plan.target.slot_id) != plan:
+            raise DataStoreError("Protected switch plan is stale; inspect again.")
+        selector = self._selector()
+        # A consistent opaque-slot lock order prevents A->B/B->A deadlock.
+        # All stage locks precede the distinct selector lock used by save().
+        with ExitStack() as stack:
+            for reviewed in sorted((plan.current, plan.target), key=lambda row: row.slot_id.hex):
+                stage = self._stage(reviewed.slot_id)
+                snapshot = stack.enter_context(
+                    stage._locked_verified_snapshot(
+                        expected_revision=reviewed.revision,
+                        expected_inventory=reviewed.inventory,
+                    )
+                )
+                if snapshot.profile_id != reviewed.profile_id:
+                    raise DataStoreError("Protected stage identity changed; inspect again.")
+            selected, current_slot, current_profile = self._read_selection(selector)
+            if (
+                selected.profile_id != plan.selector_id
+                or selected.revision != plan.selector_revision
+                or current_slot != plan.current.slot_id
+                or current_profile != plan.current.profile_id
+            ):
+                raise DataStoreError("Protected selection changed; inspect it again.")
+            committed = selector.save(
+                {
+                    "format": _FORMAT,
+                    "slot_id": plan.target.slot_id.hex,
+                    "profile_id": plan.target.profile_id.hex,
+                },
+                expected_revision=plan.selector_revision,
+            )
+            if selector.load() != committed:
+                raise DataStoreError("Switch could not be verified; preserve it for review.")
+        self.open_selected()
+        if selector.load() != committed:
+            raise DataStoreError("Protected selection changed while opening; inspect it again.")
+
     def open_selected(self) -> ProtectedApplicationRepository:
         """Open only the authenticated selected slot, or fail closed.
 
@@ -235,12 +347,7 @@ class ProtectedProfileSelection:
         a recovery condition, including when there are other valid stages.
         """
         selector = self._selector()
-        self._require_present(selector)
-        selected = selector.load()
-        value = selected.state
-        if set(value) != {"format", "slot_id", "profile_id"} or value["format"] != _FORMAT:
-            raise DataStoreError("Unknown protected selection format; review recovery.")
-        slot_id, profile_id = _parse_id(value["slot_id"]), _parse_id(value["profile_id"])
+        selected, slot_id, profile_id = self._read_selection(selector)
         plan = self._review_stage(slot_id)
         if plan.profile_id != profile_id or not plan.ready:
             raise DataStoreError("Selected protected profile identity or readiness differs.")
