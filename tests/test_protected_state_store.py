@@ -26,6 +26,7 @@ from core.legacy_profile_migration import (
     stage_closed_legacy_profile,
 )
 from core.privacy import VoicePrivacyService
+from core.protected_audio_recovery import inspect_orphan_recordings, recover_orphan_recordings
 from core.protected_profile_backup import (
     export_completed_stage,
     restore_to_new_stage,
@@ -860,3 +861,148 @@ def test_dangling_logical_audio_reference_fails_closed(tmp_path: Path) -> None:
     with pytest.raises(DataStoreError):
         ProtectedApplicationRepository(store)
     _assert_source(source, expected)
+
+
+def test_recover_interrupted_recordings_without_inventing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    original_write = protected_state_store._write_ciphertext
+
+    def interrupt(path: Path, data: bytes, *, create: bool) -> None:
+        if path == store.path and not create:
+            raise KeyboardInterrupt
+        original_write(path, data, create=create)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(protected_state_store, "_write_ciphertext", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            repository.append_recording(_synthetic_wav())
+    before = store.path.read_bytes()
+    audio_before = {path.name: path.read_bytes() for path in stage.rglob("*.ttaudio")}
+    assert len(audio_before) == 2
+    plan = inspect_orphan_recordings(store)
+    assert plan.profile_id == initial.profile_id
+    assert len(plan.recovered) == 1
+    assert store.path.read_bytes() == before
+    with pytest.raises(DataStoreError):
+        recover_orphan_recordings(store, plan, confirmed=False)
+    assert store.path.read_bytes() == before
+    refs = recover_orphan_recordings(store, plan, confirmed=True)
+    assert len(refs) == 1
+    assert refs[0] == plan.recovered[0].reference
+    assert audio_before == {path.name: path.read_bytes() for path in stage.rglob("*.ttaudio")}
+    reopened = ProtectedApplicationRepository(store)
+    assert reopened.read_recording(refs[0]) == _synthetic_wav()
+    assert reopened.load()["records"]["voice"][0]["audio_saved_path"] == "synthetic.wav"
+    assert len(reopened.load()["records"]["voice"]) == 1
+    logical = snapshot_completed_stage(store)
+    for name, data in expected.items():
+        assert logical[name] == data
+    assert logical[plan.recovered[0].logical_name] == _synthetic_wav()
+    assert not inspect_orphan_recordings(store).recovered
+    with pytest.raises(DataStoreError):
+        recover_orphan_recordings(store, plan, confirmed=True)
+    assert not list(stage.rglob("*.wav"))
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "corrupt", "bad-orphan", "unknown-entry", "incomplete", "too-many"]
+)
+def test_orphan_inspection_refuses_unsafe_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    from core import protected_audio_recovery
+
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    orphan = uuid4()
+    store.write_audio(
+        orphan, b"not a wav" if damage == "bad-orphan" else _synthetic_wav(),
+        expected_revision=initial.revision,
+    )
+    folder = stage / "profile.ttstate.audio"
+    catalogued = folder / (initial.state["audio"]["audio/synthetic.wav"]["id"] + ".ttaudio")
+    if damage == "missing":
+        catalogued.unlink()
+    elif damage == "corrupt":
+        catalogued.write_bytes(b"damaged")
+    elif damage == "unknown-entry":
+        (folder / "unexpected.tmp").write_bytes(b"synthetic unknown")
+    elif damage == "incomplete":
+        initial.state["migration_complete"] = False
+        store.save(initial.state, expected_revision=initial.revision)
+    elif damage == "too-many":
+        monkeypatch.setattr(
+            protected_audio_recovery, "MAX_MANAGED_FILES", len(initial.state["documents"]) + 1
+        )
+    before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+    with pytest.raises(DataStoreError):
+        inspect_orphan_recordings(store)
+    assert before == {
+        p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()
+    }
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("change", ["state", "inventory", "tamper"])
+def test_orphan_recovery_requires_exact_reviewed_plan(tmp_path: Path, change: str) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    orphan = uuid4()
+    store.write_audio(orphan, _synthetic_wav(), expected_revision=initial.revision)
+    plan = inspect_orphan_recordings(store)
+    if change == "state":
+        store.save(initial.state, expected_revision=initial.revision)
+    elif change == "inventory":
+        store.write_audio(uuid4(), _synthetic_wav(), expected_revision=initial.revision)
+    else:
+        folder = stage / "profile.ttstate.audio"
+        (folder / (orphan.hex + ".ttaudio")).write_bytes(b"damaged")
+    before = {p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()}
+    with pytest.raises(DataStoreError):
+        recover_orphan_recordings(store, plan, confirmed=True)
+    assert before == {
+        p.relative_to(stage): p.read_bytes() for p in stage.rglob("*") if p.is_file()
+    }
+
+
+def test_orphan_adoption_rechecks_inventory_under_commit_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    store.write_audio(uuid4(), _synthetic_wav(), expected_revision=initial.revision)
+    plan = inspect_orphan_recordings(store)
+    original_save = ProtectedStateStore.save_with_verified_audio_inventory
+
+    def introduce_new_object(self, state, *, expected_revision, expected_inventory):
+        self.write_audio(uuid4(), _synthetic_wav(), expected_revision=expected_revision)
+        return original_save(
+            self, state, expected_revision=expected_revision,
+            expected_inventory=expected_inventory,
+        )
+
+    monkeypatch.setattr(
+        ProtectedStateStore, "save_with_verified_audio_inventory", introduce_new_object
+    )
+    original = store.path.read_bytes()
+    with pytest.raises(DataStoreError):
+        recover_orphan_recordings(store, plan, confirmed=True)
+    assert store.path.read_bytes() == original
+    assert len(inspect_orphan_recordings(store).recovered) == 2

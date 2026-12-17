@@ -51,6 +51,15 @@ class ProtectedSnapshot:
     state: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class AudioObjectInfo:
+    """Authenticated in-memory inventory row; no recorded audio content."""
+
+    object_id: UUID
+    byte_count: int
+    sha256: str
+
+
 def _revision(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -336,16 +345,78 @@ class ProtectedStateStore:
             envelope = seal_profile_data(key, data, purpose="audio", object_id=object_id)
             _write_ciphertext(path, envelope, create=True)
 
+    def _read_audio_object(self, key: bytes, object_id: UUID) -> bytes:
+        path = self._audio_path(object_id, create_dir=False)
+        try:
+            with path.open("rb") as stream:
+                envelope = stream.read(MAX_PLAINTEXT_BYTES + 65)
+        except OSError as exc:
+            raise DataStoreError("Protected audio could not be read.") from exc
+        return open_profile_data(key, envelope, purpose="audio", object_id=object_id)
+
     def read_audio(self, object_id: UUID, *, expected_revision: str | None = None) -> bytes:
         """Read an authentic bounded audio object without creating one."""
         with _exclusive_lock(self.lock_path):
             snapshot, key, _ = self._open(self._read())
             if expected_revision is not None and snapshot.revision != expected_revision:
                 raise DataStoreError("Protected profile changed; reload before reading audio.")
-            path = self._audio_path(object_id, create_dir=False)
-            try:
-                with path.open("rb") as stream:
-                    envelope = stream.read(MAX_PLAINTEXT_BYTES + 65)
-            except OSError as exc:
-                raise DataStoreError("Protected audio could not be read.") from exc
-            return open_profile_data(key, envelope, purpose="audio", object_id=object_id)
+            return self._read_audio_object(key, object_id)
+
+    def _inspect_audio_inventory(self, key: bytes) -> tuple[AudioObjectInfo, ...]:
+        """Under the store lock, authenticate all canonical objects and bound the read."""
+        directory = self.path.with_name(self.path.name + ".audio")
+        if directory.is_symlink() or directory.is_junction():
+            raise DataStoreError("Unsafe protected audio directory.")
+        if not directory.exists():
+            return ()
+        if not directory.is_dir():
+            raise DataStoreError("Unsafe protected audio directory.")
+        observed: list[AudioObjectInfo] = []
+        total = 0
+        try:
+            for path in directory.iterdir():
+                if (
+                    len(observed) >= 4000
+                    or path.is_symlink() or path.is_junction() or not path.is_file()
+                    or not path.name.endswith(".ttaudio")
+                ):
+                    raise DataStoreError("Unexpected or oversized protected audio inventory.")
+                object_id = UUID(hex=path.name[:-len(".ttaudio")])
+                if path.name != object_id.hex + ".ttaudio":
+                    raise DataStoreError("Noncanonical protected audio object name.")
+                data = self._read_audio_object(key, object_id)
+                total += len(data)
+                if total > MAX_PLAINTEXT_BYTES:
+                    raise DataStoreError("Protected audio inventory exceeds the size limit.")
+                observed.append(
+                    AudioObjectInfo(object_id, len(data), hashlib.sha256(data).hexdigest())
+                )
+        except (OSError, ValueError) as exc:
+            raise DataStoreError("Protected audio inventory could not be inspected.") from exc
+        return tuple(sorted(observed, key=lambda row: row.object_id.hex))
+
+    def inspect_audio_inventory(self, *, expected_revision: str) -> tuple[AudioObjectInfo, ...]:
+        """Authenticate actual audio inventory without modifying any object or state."""
+        with _exclusive_lock(self.lock_path):
+            snapshot, key, _ = self._open(self._read())
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; inspect it again.")
+            return self._inspect_audio_inventory(key)
+
+    def save_with_verified_audio_inventory(
+        self,
+        state: dict[str, Any],
+        *,
+        expected_revision: str,
+        expected_inventory: tuple[AudioObjectInfo, ...],
+    ) -> ProtectedSnapshot:
+        """Commit a reviewed catalog update, without creating or removing audio files."""
+        with _exclusive_lock(self.lock_path):
+            snapshot, key, wrapped = self._open(self._read())
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; inspect it again.")
+            if self._inspect_audio_inventory(key) != expected_inventory:
+                raise DataStoreError("Protected audio inventory changed; inspect it again.")
+            updated, data = self._prepare_update(snapshot, key, wrapped, state)
+            _write_ciphertext(self.path, data, create=False)
+            return updated
