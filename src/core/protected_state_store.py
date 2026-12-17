@@ -221,17 +221,22 @@ class ProtectedStateStore:
             _check_path(self.path)
             if self.path.exists():
                 raise DataStoreError("Protected profile already exists; refusing to overwrite.")
-            identity = uuid4()
-            plain = _serialize(state)
-            key = generate_profile_key()
-            wrapped = self.protector.wrap(key)
-            envelope = seal_profile_data(key, plain, purpose="state", object_id=identity)
-            data = _container(identity, wrapped, envelope)
-            snapshot, _, _ = self._open(data)
-            if snapshot.state != state:
-                raise DataStoreError("Protected state roundtrip was not lossless.")
+            snapshot, data = self._prepare_create(state)
             _write_ciphertext(self.path, data, create=True)
             return snapshot
+
+    def _prepare_create(self, state: dict[str, Any]) -> tuple[ProtectedSnapshot, bytes]:
+        """Prepare and verify a new independent encrypted state without publishing."""
+        identity = uuid4()
+        plain = _serialize(state)
+        key = generate_profile_key()
+        wrapped = self.protector.wrap(key)
+        envelope = seal_profile_data(key, plain, purpose="state", object_id=identity)
+        data = _container(identity, wrapped, envelope)
+        snapshot, _, _ = self._open(data)
+        if snapshot.state != state:
+            raise DataStoreError("Protected state roundtrip was not lossless.")
+        return snapshot, data
 
     def load(self) -> ProtectedSnapshot:
         """Load an authentic existing state without modifying its bytes."""

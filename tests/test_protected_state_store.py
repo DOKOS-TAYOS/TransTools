@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import wave
@@ -38,8 +39,10 @@ from core.protected_profile_backup import (
     snapshot_completed_stage,
 )
 from core.protected_profile_selection import (
+    RECOVERY_DIRECTORY,
     SELECTION_FILE,
     SLOTS_DIRECTORY,
+    CorruptSelectionRecoveryPlan,
     MissingSelectionRecoveryPlan,
     ProfileReselectionPlan,
     ProtectedProfileSelection,
@@ -1916,6 +1919,176 @@ def test_missing_selection_recovery_competing_reviews_create_only_one_marker(
     recovered = selector.load()
     assert recovered.state["slot_id"] == winner.target.slot_id.hex
     assert recovered.state["profile_id"] == winner.target.profile_id.hex
+    registry.open_selected()
+    assert _profile_tree_bytes(root) == before
+    _assert_source(source, expected)
+
+
+def _truncate_recognized_selector(selector: ProtectedStateStore) -> bytes:
+    raw = selector.path.read_bytes()[:5]
+    assert raw == b"TTPS\x01"
+    selector.path.write_bytes(raw)
+    return raw
+
+
+def test_corrupt_selection_recovery_preserves_reviewed_evidence(tmp_path: Path) -> None:
+    root, source, first, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    initial = selector.load()
+    before = _profile_tree_bytes(root)
+    raw = _truncate_recognized_selector(selector)
+    plan = registry.review_corrupt_recovery(others[0])
+    assert plan.target.slot_id == others[0] and plan.ready
+    assert plan.marker_sha256 == hashlib.sha256(raw).hexdigest()
+    assert plan.marker_size == len(raw)
+    directory = root / RECOVERY_DIRECTORY
+    assert not directory.exists()
+    with pytest.raises(DataStoreError):
+        registry.recover_corrupt_selection(plan, confirmed=False)
+    assert selector.path.read_bytes() == raw and not directory.exists()
+    registry.recover_corrupt_selection(plan, confirmed=True)
+    evidence = directory / (plan.marker_sha256 + ".ttstate")
+    assert evidence.read_bytes() == raw
+    recovered = selector.load()
+    assert recovered.profile_id != initial.profile_id
+    assert recovered.state["slot_id"] == others[0].hex
+    assert recovered.state["profile_id"] == plan.target.profile_id.hex
+    registry.open_selected()
+    assert _profile_tree_bytes(root) == before
+    with pytest.raises(DataStoreError):
+        registry.recover_corrupt_selection(plan, confirmed=True)
+    assert evidence.read_bytes() == raw and selector.load() == recovered
+    selector.path.unlink()
+    selector.lock_path.unlink()
+    with pytest.raises(DataStoreError):
+        registry.review_initial(first)
+    assert evidence.read_bytes() == raw
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["healthy", "unknown", "bad-tag", "wrong-key", "missing-lock"])
+def test_corrupt_selection_recovery_refuses_ambiguous_evidence(
+    tmp_path: Path, damage: str,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    if damage == "unknown":
+        selector.path.write_bytes(b"TTPS\x02")
+    elif damage == "bad-tag":
+        raw = selector.path.read_bytes()
+        selector.path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    elif damage == "wrong-key":
+        # A structurally intact marker wrapped by another key domain.
+        selector.path.unlink()
+        ProtectedStateStore(selector.path, TestOnlyProtector()).create({"synthetic": True})
+    elif damage == "missing-lock":
+        _truncate_recognized_selector(selector)
+        selector.lock_path.unlink()
+    registry = ProtectedProfileSelection(root, protector)
+    before = selector.path.read_bytes()
+    profiles = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.review_corrupt_recovery(others[0])
+    assert selector.path.read_bytes() == before
+    assert not (root / RECOVERY_DIRECTORY).exists()
+    assert _profile_tree_bytes(root) == profiles
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("change", ["marker", "stage", "evidence"])
+def test_corrupt_selection_recovery_rejects_stale_or_conflicting_review(
+    tmp_path: Path, change: str,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    raw = _truncate_recognized_selector(selector)
+    plan = registry.review_corrupt_recovery(others[0])
+    directory = root / RECOVERY_DIRECTORY
+    if change == "marker":
+        selector.path.write_bytes(raw + b"\x00")
+    elif change == "stage":
+        stage = registry._stage(others[0])
+        snapshot = stage.load()
+        stage.save(snapshot.state, expected_revision=snapshot.revision)
+    else:
+        directory.mkdir()
+        (directory / (plan.marker_sha256 + ".ttstate")).write_bytes(b"conflict")
+    before = selector.path.read_bytes()
+    profiles = _profile_tree_bytes(root)
+    with pytest.raises(DataStoreError):
+        registry.recover_corrupt_selection(plan, confirmed=True)
+    assert selector.path.read_bytes() == before
+    assert _profile_tree_bytes(root) == profiles
+    if change == "evidence":
+        assert (directory / (plan.marker_sha256 + ".ttstate")).read_bytes() == b"conflict"
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_corrupt_selection_uncertain_publication_retains_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool,
+) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(tmp_path)
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    raw = _truncate_recognized_selector(selector)
+    plan = registry.review_corrupt_recovery(others[0])
+    profiles = _profile_tree_bytes(root)
+    original = protected_state_store._write_ciphertext
+
+    def fail(path: Path, content: bytes, *, create: bool) -> None:
+        if path.name != SELECTION_FILE:
+            original(path, content, create=create)
+            return
+        if after_publish:
+            original(path, content, create=create)
+        raise DataStoreError("Synthetic damaged-selection publication failure.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(protected_state_store, "_write_ciphertext", fail)
+        with pytest.raises(DataStoreError):
+            registry.recover_corrupt_selection(plan, confirmed=True)
+    evidence = root / RECOVERY_DIRECTORY / (plan.marker_sha256 + ".ttstate")
+    assert evidence.read_bytes() == raw
+    if after_publish:
+        assert selector.load().state["slot_id"] == others[0].hex
+        registry.open_selected()
+    else:
+        assert selector.path.read_bytes() == raw
+        assert registry.review_corrupt_recovery(others[0]) == plan
+    assert _profile_tree_bytes(root) == profiles
+    _assert_source(source, expected)
+
+
+def test_corrupt_selection_competing_reviews_publish_one_marker(tmp_path: Path) -> None:
+    root, source, _, others, protector, expected = _reselection_fixture(
+        tmp_path, alternatives=2,
+    )
+    registry = ProtectedProfileSelection(root, protector)
+    selector = ProtectedStateStore(root / SELECTION_FILE, protector)
+    raw = _truncate_recognized_selector(selector)
+    plans = [registry.review_corrupt_recovery(slot) for slot in others]
+    before = _profile_tree_bytes(root)
+    barrier = Barrier(2)
+
+    def attempt(plan: CorruptSelectionRecoveryPlan) -> bool:
+        barrier.wait(timeout=10)
+        try:
+            registry.recover_corrupt_selection(plan, confirmed=True)
+            return True
+        except DataStoreError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, plans))
+    assert results.count(True) == 1
+    winner = plans[results.index(True)]
+    assert selector.load().state["slot_id"] == winner.target.slot_id.hex
+    evidence = root / RECOVERY_DIRECTORY / (winner.marker_sha256 + ".ttstate")
+    assert evidence.read_bytes() == raw
+    assert list(evidence.parent.iterdir()) == [evidence]
     registry.open_selected()
     assert _profile_tree_bytes(root) == before
     _assert_source(source, expected)

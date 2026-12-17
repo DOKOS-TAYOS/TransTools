@@ -8,12 +8,16 @@ All writers must be closed during review and selection.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from core import protected_state_store
 from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX, stage_fresh_profile
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_repository import (
@@ -33,7 +37,11 @@ SELECTION_FILE = "active.ttstate"
 SLOTS_DIRECTORY = "profiles"
 _STATE_FILE = "profile.ttstate"
 _FORMAT = "active-profile-selection-v1"
-_REGISTRY_ENTRIES = {SELECTION_FILE, SELECTION_FILE + ".lock", SLOTS_DIRECTORY}
+RECOVERY_DIRECTORY = "selector-recovery"
+_REGISTRY_ENTRIES = {
+    SELECTION_FILE, SELECTION_FILE + ".lock", SLOTS_DIRECTORY, RECOVERY_DIRECTORY,
+}
+_EVIDENCE_NAME = re.compile(r"[0-9a-f]{64}\.ttstate")
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,19 @@ class MissingSelectionRecoveryPlan:
         return self.target.ready
 
 
+@dataclass(frozen=True)
+class CorruptSelectionRecoveryPlan:
+    """Explicit target and exact recognized malformed version-1 marker."""
+
+    target: ProfileSelectionPlan
+    marker_sha256: str
+    marker_size: int
+
+    @property
+    def ready(self) -> bool:
+        return self.target.ready
+
+
 def _safe_directory(path: Path) -> Path:
     if path.is_symlink() or path.is_junction() or not path.is_dir():
         raise DataStoreError("Protected registry or slot is missing or unsafe; review recovery.")
@@ -124,6 +145,18 @@ class ProtectedProfileSelection:
         except OSError:
             raise DataStoreError("Protected registry could not be inspected.") from None
         _safe_directory(root / SLOTS_DIRECTORY)
+        evidence = root / RECOVERY_DIRECTORY
+        if evidence.exists() or evidence.is_symlink() or evidence.is_junction():
+            directory = _safe_directory(evidence)
+            try:
+                for entry in directory.iterdir():
+                    if (
+                        not _EVIDENCE_NAME.fullmatch(entry.name)
+                        or entry.is_symlink() or entry.is_junction() or not entry.is_file()
+                    ):
+                        raise DataStoreError("Unsafe selector evidence; inspect registry.")
+            except OSError:
+                raise DataStoreError("Cannot inspect selection recovery evidence.") from None
         return root
 
     def _selector(self) -> ProtectedStateStore:
@@ -149,7 +182,11 @@ class ProtectedProfileSelection:
     def _require_initial_absent(cls, selector: ProtectedStateStore) -> None:
         cls._require_absent(selector)
         lock = selector.lock_path
-        if lock.exists() or lock.is_symlink() or lock.is_junction():
+        evidence = selector.path.parent / RECOVERY_DIRECTORY
+        if (
+            lock.exists() or lock.is_symlink() or lock.is_junction()
+            or evidence.exists() or evidence.is_symlink() or evidence.is_junction()
+        ):
             raise DataStoreError("Prior selection activity; review explicit recovery.")
 
     @classmethod
@@ -330,6 +367,99 @@ class ProtectedProfileSelection:
             })
             if selector.load() != committed:
                 raise DataStoreError("Recovery could not be verified; preserve it for review.")
+        self.open_selected()
+        if selector.load() != committed:
+            raise DataStoreError("Recovered selection changed while opening; inspect it again.")
+
+    @classmethod
+    def _malformed_marker(cls, selector: ProtectedStateStore) -> bytes:
+        """Only recognized version-1 structural damage; no attempt to unwrap a key."""
+        cls._require_present(selector)
+        lock = selector.lock_path
+        if lock.is_symlink() or lock.is_junction() or not lock.is_file():
+            raise DataStoreError("Missing or unsafe selection lock; review registry history.")
+        raw = selector._read()
+        if not raw.startswith(protected_state_store._MAGIC):
+            raise DataStoreError("Unrecognized selection format; preserve for separate review.")
+        try:
+            protected_state_store._split(raw)
+        except DataStoreError:
+            return raw
+        raise DataStoreError("Selection structure is intact; review authentication or key.")
+
+    def review_corrupt_recovery(self, slot_id: UUID) -> CorruptSelectionRecoveryPlan:
+        """Review one explicit ready target, not the identity of the former selection."""
+        selector = self._selector()
+        # Do not create a missing lock during review.
+        self._malformed_marker(selector)
+        with protected_state_store._exclusive_lock(selector.lock_path):
+            raw = self._malformed_marker(selector)
+        target = self._review_stage(slot_id)
+        if not target.ready:
+            raise DataStoreError("Resolve protected profile review issues before recovery.")
+        with protected_state_store._exclusive_lock(selector.lock_path):
+            if self._malformed_marker(selector) != raw:
+                raise DataStoreError("Damaged selection changed; inspect it again.")
+        return CorruptSelectionRecoveryPlan(
+            target, hashlib.sha256(raw).hexdigest(), len(raw),
+        )
+
+    def recover_corrupt_selection(
+        self, plan: CorruptSelectionRecoveryPlan, *, confirmed: bool,
+    ) -> None:
+        """Retain the exact old file before publishing a new independently encrypted selector."""
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed damaged-selection recovery.")
+        if (
+            not isinstance(plan, CorruptSelectionRecoveryPlan)
+            or not isinstance(plan.target, ProfileSelectionPlan)
+            or not plan.ready
+        ):
+            raise DataStoreError("Resolve protected profile review issues before recovery.")
+        target = plan.target
+        if self.review_corrupt_recovery(target.slot_id) != plan:
+            raise DataStoreError("Damaged selection recovery plan is stale; inspect again.")
+        selector = self._selector()
+        stage = self._stage(target.slot_id)
+        with stage._locked_verified_snapshot(
+            expected_revision=target.revision, expected_inventory=target.inventory
+        ) as snapshot:
+            if snapshot.profile_id != target.profile_id:
+                raise DataStoreError("Protected stage identity changed; inspect it again.")
+            with protected_state_store._exclusive_lock(selector.lock_path):
+                raw = self._malformed_marker(selector)
+                if len(raw) != plan.marker_size or hashlib.sha256(raw).hexdigest() != (
+                    plan.marker_sha256
+                ):
+                    raise DataStoreError("Damaged selection changed; inspect it again.")
+                committed, data = selector._prepare_create({
+                    "format": _FORMAT,
+                    "slot_id": target.slot_id.hex,
+                    "profile_id": target.profile_id.hex,
+                })
+                directory = self._root() / RECOVERY_DIRECTORY
+                try:
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    directory = _safe_directory(directory)
+                    evidence = directory / (plan.marker_sha256 + ".ttstate")
+                    # An existing evidence file must match exactly. Never clobber it.
+                    if not evidence.exists() and not evidence.is_symlink():
+                        os.link(selector.path, evidence)
+                    if evidence.is_symlink() or evidence.is_junction() or not evidence.is_file():
+                        raise DataStoreError("Unsafe damaged-selection evidence.")
+                    with evidence.open("rb") as stream:
+                        if stream.read(len(raw) + 1) != raw:
+                            raise DataStoreError("Damaged-selection evidence differs.")
+                except OSError:
+                    raise DataStoreError("Cannot preserve damaged selection.") from None
+                if selector._read() != raw:
+                    raise DataStoreError("Damaged selection changed; inspect again.")
+                # The exact prior bytes are retained independently of the pathname
+                # replacement. Neither evidence nor a possibly committed marker is
+                # deleted after uncertain publication.
+                protected_state_store._write_ciphertext(selector.path, data, create=False)
+                if selector._open(selector._read())[0] != committed:
+                    raise DataStoreError("Recovery could not be verified; preserve for review.")
         self.open_selected()
         if selector.load() != committed:
             raise DataStoreError("Recovered selection changed while opening; inspect it again.")
