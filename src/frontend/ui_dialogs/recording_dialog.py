@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import date, datetime
+from io import BytesIO
 from threading import Thread
 from tkinter import BooleanVar, StringVar, Toplevel, messagebox, ttk
 from typing import Any
@@ -13,6 +14,8 @@ from config import UI_STYLE, get_audio_dir
 from config.env import get_env_from_schema
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
+from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX
+from core.service import AppService
 from core.types import VoiceAnalysisResult
 from frontend.window_utils import expand_window_size_to_requested_layout, place_window_centered
 from i18n import t
@@ -46,6 +49,17 @@ def _save_audio(audio_data, sample_rate: int, enabled: bool) -> str:
     path = out_dir / f"recording_{ts}.wav"
     sf.write(str(path), audio_data, sample_rate)
     return str(path.resolve())
+
+
+def _encode_wav(audio_data, sample_rate: int) -> bytes:
+    """Encode the same PCM WAV into memory for the protected storage route."""
+    try:
+        import soundfile as sf
+    except ImportError:
+        raise DataStoreError(t("recording.audio_writer_unavailable")) from None
+    stream = BytesIO()
+    sf.write(stream, audio_data, sample_rate, format="WAV", subtype="PCM_16")
+    return stream.getvalue()
 
 
 def _collect_record_form_state(
@@ -85,6 +99,12 @@ def _process_recorded_audio(
     if not (save_history or save_audio):
         return ""
     result: VoiceAnalysisResult | None = analyze_audio(audio, sample_rate) if save_history else None
+    if save_audio and isinstance(app_service, AppService) and app_service.uses_protected_storage:
+        return app_service.add_protected_recording(
+            target_date=target_date,
+            audio_wav=_encode_wav(audio, sample_rate),
+            analysis=result,
+        )
     audio_path = _save_audio(audio, sample_rate, enabled=True) if save_audio else ""
     if result is not None:
         app_service.add_voice_record(
@@ -235,7 +255,10 @@ def show_recording_dialog(parent, app_service=None) -> None:
         ready_frame.pack_forget()
         recording_frame.pack_forget()
         if audio_path:
-            path_label.configure(text=t("recording.audio_saved_at", path=audio_path))
+            if audio_path.startswith(AUDIO_REFERENCE_PREFIX):
+                path_label.configure(text=t("recording.audio_saved_protected"))
+            else:
+                path_label.configure(text=t("recording.audio_saved_at", path=audio_path))
             path_label.pack(pady=(0, 12))
         else:
             path_label.pack_forget()

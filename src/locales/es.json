@@ -158,6 +158,7 @@
     "recording.saved_ok":  "Grabación registrada correctamente.",
     "recording.completed":  "Grabación completada",
     "recording.audio_saved_at":  "Audio guardado en: {path}",
+    "recording.audio_saved_protected":  "Audio conservado en almacenamiento protegido.",
     "recording.error_recording":  "Error de grabación",
     "recording.error_recording_msg":  "Error durante la grabación.",
     "recording.error_analysis":  "Error de análisis",

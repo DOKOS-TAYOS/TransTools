@@ -1,6 +1,6 @@
 """Durable, isolated protected profile-state storage.
 
-Not connected to AppService, legacy imports or the UI yet. All writes are
+Explicit stage storage, not a default application profile. All writes are
 ciphertext; a wrapped key and the authenticated state share one versioned file.
 """
 
@@ -237,14 +237,71 @@ class ProtectedStateStore:
             snapshot, key, wrapped = self._open(original)
             if snapshot.revision != expected_revision:
                 raise DataStoreError("Protected profile changed; reload before saving.")
-            envelope = seal_profile_data(
-                key, _serialize(state), purpose="state", object_id=snapshot.profile_id
-            )
-            data = _container(snapshot.profile_id, wrapped, envelope)
-            updated, _, _ = self._open(data)
-            if updated.state != state:
-                raise DataStoreError("Protected state roundtrip was not lossless.")
+            updated, data = self._prepare_update(snapshot, key, wrapped, state)
             _write_ciphertext(self.path, data, create=False)
+            return updated
+
+    def _prepare_update(
+        self, snapshot: ProtectedSnapshot, key: bytes, wrapped: bytes, state: dict[str, Any]
+    ) -> tuple[ProtectedSnapshot, bytes]:
+        envelope = seal_profile_data(
+            key, _serialize(state), purpose="state", object_id=snapshot.profile_id
+        )
+        data = _container(snapshot.profile_id, wrapped, envelope)
+        updated, _, _ = self._open(data)
+        if updated.state != state:
+            raise DataStoreError("Protected state roundtrip was not lossless.")
+        return updated, data
+
+    def save_with_audio(
+        self,
+        state: dict[str, Any],
+        object_id: UUID,
+        audio: bytes,
+        *,
+        expected_revision: str,
+    ) -> ProtectedSnapshot:
+        """Publish one verified immutable object and the caller's catalog/record update.
+
+        Hold the same cooperative lock throughout. Prepare and validate both
+        ciphertexts before writing. A crash between publications can leave an
+        unreferenced encrypted object; the completed-stage inventory rejects it.
+        Never remove an object if state publication might have succeeded.
+        """
+        with _exclusive_lock(self.lock_path):
+            original = self._read()
+            snapshot, key, wrapped = self._open(original)
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; reload before writing audio.")
+            updated, data = self._prepare_update(snapshot, key, wrapped, state)
+            envelope = seal_profile_data(key, audio, purpose="audio", object_id=object_id)
+            path = self._audio_path(object_id, create_dir=True)
+            _write_ciphertext(path, envelope, create=True)
+            try:
+                # Read back the published encrypted object before making it reachable.
+                with path.open("rb") as stream:
+                    published = stream.read(len(envelope) + 1)
+                if published != envelope or open_profile_data(
+                    key, published, purpose="audio", object_id=object_id
+                ) != audio:
+                    raise DataStoreError("Protected audio verification failed.")
+                _write_ciphertext(self.path, data, create=False)
+            except Exception as exc:
+                # Only roll back our own exact ciphertext and only while the
+                # original state is still present. Uncertain failures remain
+                # detectable as orphans; there is no silent discard on reopen.
+                try:
+                    if self._read() == original:
+                        _check_path(path)
+                        with path.open("rb") as stream:
+                            unchanged = stream.read(len(envelope) + 1) == envelope
+                        if unchanged:
+                            path.unlink()
+                except (OSError, DataStoreError):
+                    pass
+                raise DataStoreError(
+                    "Protected recording commit failed; close and inspect the stage."
+                ) from exc
             return updated
 
     def _audio_path(self, object_id: UUID, *, create_dir: bool) -> Path:
@@ -279,10 +336,12 @@ class ProtectedStateStore:
             envelope = seal_profile_data(key, data, purpose="audio", object_id=object_id)
             _write_ciphertext(path, envelope, create=True)
 
-    def read_audio(self, object_id: UUID) -> bytes:
+    def read_audio(self, object_id: UUID, *, expected_revision: str | None = None) -> bytes:
         """Read an authentic bounded audio object without creating one."""
         with _exclusive_lock(self.lock_path):
-            _, key, _ = self._open(self._read())
+            snapshot, key, _ = self._open(self._read())
+            if expected_revision is not None and snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; reload before reading audio.")
             path = self._audio_path(object_id, create_dir=False)
             try:
                 with path.open("rb") as stream:

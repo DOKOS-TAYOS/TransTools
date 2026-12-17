@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import json
 import os
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
 
+import numpy as np
 import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from core import protected_backup
+from core import protected_backup, protected_state_store
 from core.active_profile_crypto import WindowsUserKeyProtector
-from core.legacy_profile_migration import stage_closed_legacy_profile
+from core.legacy_profile_migration import (
+    AUDIO_REFERENCE_PREFIX,
+    stage_authenticated_snapshot,
+    stage_closed_legacy_profile,
+)
 from core.privacy import VoicePrivacyService
 from core.protected_profile_backup import (
     export_completed_stage,
@@ -28,6 +35,7 @@ from core.protected_repository import ProtectedApplicationRepository
 from core.protected_state_store import ProtectedStateStore
 from core.service import AppService
 from core.types import VoiceAnalysisResult
+from frontend.ui_dialogs import recording_dialog
 from utils import DataStoreError
 
 
@@ -592,3 +600,263 @@ def test_protected_application_refuses_external_privacy_key(tmp_path: Path) -> N
     other = VoicePrivacyService(tmp_path / "synthetic-test.key")
     with pytest.raises(DataStoreError):
         AppService(repository=repository, privacy=other)
+
+
+def _synthetic_wav() -> bytes:
+    stream = BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00\x01\x00" * 250)
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("save_history", "save_audio"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_protected_recording_retention_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_history: bool, save_audio: bool
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    service = AppService(repository=repository)
+    analysis_calls: list[bool] = []
+    synthetic_analysis = VoiceAnalysisResult(
+        210.0, 10.0, 180.0, 220.0, 0.1, [0.2, 0.3, 0.5]
+    )
+
+    def analyze(_audio, _rate) -> VoiceAnalysisResult:
+        analysis_calls.append(True)
+        return synthetic_analysis
+
+    def unexpected_plaintext(*_args, **_kwargs) -> str:
+        pytest.fail("Protected recording must never initialize the plaintext WAV writer.")
+
+    monkeypatch.setattr(recording_dialog, "analyze_audio", analyze)
+    monkeypatch.setattr(recording_dialog, "_save_audio", unexpected_plaintext)
+    ref = recording_dialog._process_recorded_audio(
+        service, np.zeros(800, dtype=np.float32), 8000, date(2026, 1, 1),
+        save_history=save_history, save_audio=save_audio,
+    )
+    assert analysis_calls == ([True] if save_history else [])
+    reopened = ProtectedApplicationRepository(store)
+    rows = reopened.load()["records"]["voice"]
+    assert len(rows) == (2 if save_history else 1)
+    assert rows[0]["audio_saved_path"] == "synthetic.wav"
+    assert len(reopened.list_audio_references()) == (2 if save_audio else 1)
+    if save_audio:
+        assert ref.startswith(AUDIO_REFERENCE_PREFIX)
+        wav = reopened.read_recording(ref)
+        with wave.open(BytesIO(wav), "rb") as decoded:
+            assert decoded.getframerate() == 8000
+            assert decoded.getnframes() == 800
+        assert all(wav not in item.read_bytes() for item in stage.rglob("*.ttaudio"))
+    else:
+        assert ref == ""
+    if save_history:
+        assert rows[-1]["audio_saved_path"] == (ref if save_audio else None)
+        assert service.privacy.decrypt_metrics(rows[-1]["tone_encrypted"]) is not None
+    else:
+        logical = snapshot_completed_stage(store)
+        assert logical["patient_profile.json"] == expected["patient_profile.json"]
+        assert logical["patient_history.json"] == expected["patient_history.json"]
+    assert not list(stage.rglob("*.wav"))
+    assert not list(stage.rglob("*.json"))
+    _assert_source(source, expected)
+
+
+def test_protected_recording_references_survive_portable_restore(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    service = AppService(repository=repository)
+    wav = _synthetic_wav()
+    audio_only = service.add_protected_recording(
+        target_date=date(2026, 1, 1), audio_wav=wav
+    )
+    attached = service.add_protected_recording(
+        target_date=date(2026, 1, 1), audio_wav=wav,
+        analysis=VoiceAnalysisResult(210, 10, 180, 220, 0.1, [0.2, 0.3, 0.5]),
+    )
+    assert attached != audio_only
+    assert service.get_state()["records"]["voice"][-1]["audio_saved_path"] == attached
+    backup = tmp_path / "protected.ttbackup"
+    export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    restored = tmp_path / "restored"
+    other_protector = TestOnlyProtector()
+    new = restore_to_new_stage(backup, restored, _PORTABLE_PASSWORD, other_protector)
+    assert new.state["audio"] != store.load().state["audio"]
+    reopen = ProtectedApplicationRepository(
+        ProtectedStateStore(restored / "profile.ttstate", other_protector)
+    )
+    assert reopen.list_audio_references() == repository.list_audio_references()
+    assert reopen.read_recording(audio_only) == reopen.read_recording(attached) == wav
+    assert reopen.load()["records"]["voice"][-1]["audio_saved_path"] == attached
+    with pytest.raises(DataStoreError):
+        reopen.read_recording(str(source / "audio" / "synthetic.wav"))
+    with pytest.raises(DataStoreError):
+        reopen.read_recording(AUDIO_REFERENCE_PREFIX + "audio/missing.wav")
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["bad-wav", "truncated-wav", "oversize", "file-count"])
+def test_protected_recording_invalid_input_no_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    from core import protected_repository
+
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    wav = _synthetic_wav()
+    if damage == "bad-wav":
+        wav = b"not a wav"
+    elif damage == "truncated-wav":
+        wav = wav[:-1]
+    elif damage == "oversize":
+        monkeypatch.setattr(protected_repository, "MAX_PLAINTEXT_BYTES", len(wav) - 1)
+    else:
+        monkeypatch.setattr(
+            protected_repository, "MAX_MANAGED_FILES",
+            len(store.load().state["documents"]) + len(store.load().state["audio"]),
+        )
+    before = store.path.read_bytes()
+    with pytest.raises(DataStoreError):
+        repository.append_recording(wav)
+    assert store.path.read_bytes() == before
+    assert snapshot_completed_stage(store) == expected
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("failure", ["before-state-write", "interrupt", "after-state-write"])
+def test_protected_recording_transaction_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repository = ProtectedApplicationRepository(store)
+    before = store.path.read_bytes()
+    write = protected_state_store._write_ciphertext
+
+    def fail(path: Path, content: bytes, *, create: bool) -> None:
+        if path != store.path or create:
+            write(path, content, create=create)
+            return
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "after-state-write":
+            write(path, content, create=create)
+        raise DataStoreError("Synthetic failure.")
+
+    monkeypatch.setattr(protected_state_store, "_write_ciphertext", fail)
+    with pytest.raises(KeyboardInterrupt if failure == "interrupt" else DataStoreError):
+        repository.append_recording(_synthetic_wav())
+    if failure == "before-state-write":
+        assert store.path.read_bytes() == before
+        assert snapshot_completed_stage(store) == expected
+        with pytest.raises(DataStoreError):
+            repository.load()
+        assert len(ProtectedApplicationRepository(store).list_audio_references()) == 1
+    elif failure == "interrupt":
+        assert store.path.read_bytes() == before
+        assert len(list(stage.rglob("*.ttaudio"))) == 2
+        with pytest.raises(DataStoreError):
+            snapshot_completed_stage(store)
+        with pytest.raises(DataStoreError):
+            ProtectedApplicationRepository(store)
+    else:
+        assert store.path.read_bytes() != before
+        assert len(ProtectedApplicationRepository(store).list_audio_references()) == 2
+    assert not list(stage.rglob("*.wav"))
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("field", ["patient_profile.json", "patient_history.json"])
+@pytest.mark.parametrize("version", [2, True, "1"])
+def test_protected_application_refuses_unknown_document_schema(
+    tmp_path: Path, field: str, version: int | bool | str
+) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    document = json.loads(initial.state["documents"][field])
+    document["schema_version"] = version
+    initial.state["documents"][field] = json.dumps(document)
+    store.save(initial.state, expected_revision=initial.revision)
+    before = store.path.read_bytes()
+    with pytest.raises(DataStoreError):
+        ProtectedApplicationRepository(store)
+    assert store.path.read_bytes() == before
+
+
+def test_protected_recording_competing_writers(tmp_path: Path, monkeypatch) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    repositories = [
+        ProtectedApplicationRepository(store), ProtectedApplicationRepository(store)
+    ]
+    barrier = Barrier(2)
+    save = ProtectedStateStore.save_with_audio
+
+    def wait_then_save(self, state, identity, audio, *, expected_revision):
+        barrier.wait(timeout=10)
+        return save(self, state, identity, audio, expected_revision=expected_revision)
+
+    monkeypatch.setattr(ProtectedStateStore, "save_with_audio", wait_then_save)
+
+    def record(repository: ProtectedApplicationRepository) -> str | None:
+        try:
+            return repository.append_recording(_synthetic_wav())
+        except DataStoreError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(record, repositories))
+    assert outcomes.count(None) == 1
+    winner = next(ref for ref in outcomes if ref is not None)
+    reopened = ProtectedApplicationRepository(store)
+    assert len(reopened.list_audio_references()) == 2
+    assert reopened.read_recording(winner) == _synthetic_wav()
+
+
+def test_dangling_logical_audio_reference_fails_closed(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    dangling = json.loads(expected["patient_history.json"])
+    dangling["records"]["voice"][0]["audio_saved_path"] = (
+        AUDIO_REFERENCE_PREFIX + "audio/missing.wav"
+    )
+    incomplete = {**expected, "patient_history.json": json.dumps(dangling).encode("utf-8")}
+    with pytest.raises(DataStoreError):
+        stage_authenticated_snapshot(incomplete, stage, protector)
+    assert not stage.exists()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    initial.state["documents"]["patient_history.json"] = json.dumps(dangling)
+    store.save(initial.state, expected_revision=initial.revision)
+    with pytest.raises(DataStoreError):
+        snapshot_completed_stage(store)
+    with pytest.raises(DataStoreError):
+        ProtectedApplicationRepository(store)
+    _assert_source(source, expected)

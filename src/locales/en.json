@@ -158,6 +158,7 @@
     "recording.saved_ok":  "Voice recording registered.",
     "recording.completed":  "Recording completed",
     "recording.audio_saved_at":  "Audio saved at: {path}",
+    "recording.audio_saved_protected":  "Audio retained in protected storage.",
     "recording.error_recording":  "Recording error",
     "recording.error_recording_msg":  "Error during recording.",
     "recording.error_analysis":  "Analysis error",
