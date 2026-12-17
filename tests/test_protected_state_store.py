@@ -1038,7 +1038,7 @@ def _mapping_source(path: Path) -> dict[str, bytes]:
 
 
 def test_verified_legacy_audio_mapping_preserves_source_and_audio(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, stage = tmp_path / "source", tmp_path / "stage"
     expected = _mapping_source(source)
@@ -1049,7 +1049,22 @@ def test_verified_legacy_audio_mapping_preserves_source_and_audio(
     store = ProtectedStateStore(stage / "profile.ttstate", protector)
     before = store.path.read_bytes()
     audio_before = {p.name: p.read_bytes() for p in stage.rglob("*.ttaudio")}
-    plan = inspect_legacy_audio_mapping(store, source)
+    outside = tmp_path / "outside" / "synthetic.wav"
+    original_open = Path.open
+    original_stat = Path.stat
+
+    def checked_open(path, *args, **kwargs):
+        assert path != outside
+        return original_open(path, *args, **kwargs)
+
+    def checked_stat(path, *args, **kwargs):
+        assert path != outside
+        return original_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", checked_open)
+        patch.setattr(Path, "stat", checked_stat)
+        plan = inspect_legacy_audio_mapping(store, source)
     assert plan.profile_id == initial.profile_id
     assert [item.row_index for item in plan.mappings] == [0, 1]
     assert plan.unresolved_count == 5
@@ -1087,7 +1102,9 @@ def test_verified_legacy_audio_mapping_preserves_source_and_audio(
     assert ProtectedApplicationRepository(restored).read_recording(reference) == _synthetic_wav()
 
 
-@pytest.mark.parametrize("change", ["source-audio", "source-history", "state", "inventory", "damaged"])
+@pytest.mark.parametrize(
+    "change", ["source-audio", "source-history", "state", "inventory", "damaged"]
+)
 def test_mapping_refuses_stale_inputs(tmp_path: Path, change: str) -> None:
     source, stage = tmp_path / "source", tmp_path / "stage"
     expected = _mapping_source(source)

@@ -18,7 +18,11 @@ from core.legacy_profile_migration import (
     validate_legacy_snapshot,
 )
 from core.protected_profile_backup import snapshot_completed_stage, validated_stage_catalog
-from core.protected_repository import _check_update, validate_application_documents, validate_recorded_wav
+from core.protected_repository import (
+    _check_update,
+    validate_application_documents,
+    validate_recorded_wav,
+)
 from core.protected_state_store import AudioObjectInfo, ProtectedStateStore
 from utils import DataStoreError
 
@@ -137,8 +141,10 @@ def inspect_legacy_audio_mapping(
         return LegacyAudioMappingPlan(
             snapshot.profile_id, snapshot.revision, inventory, tuple(mappings), unresolved
         )
-    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
-        raise DataStoreError("Legacy audio mapping could not be verified; preserve the source.") from exc
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        raise DataStoreError(
+            "Legacy audio mapping could not be verified; preserve the source."
+        ) from None
 
 
 def apply_legacy_audio_mapping(
