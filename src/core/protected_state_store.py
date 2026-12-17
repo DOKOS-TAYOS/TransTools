@@ -170,6 +170,14 @@ def _write_ciphertext(path: Path, content: bytes, *, create: bool) -> None:
                 pass
 
 
+def publish_new_ciphertext(path: Path, content: bytes) -> None:
+    """Flush and atomically publish an explicitly absent encrypted file."""
+    _check_path(path)
+    if path.exists():
+        raise DataStoreError("Protected destination already exists; refusing to overwrite.")
+    _write_ciphertext(path, content, create=True)
+
+
 class ProtectedStateStore:
     """Explicit create/load/save; no implicit bootstrapping or replacement key."""
 

@@ -14,8 +14,14 @@ from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from core import protected_backup
 from core.active_profile_crypto import WindowsUserKeyProtector
 from core.legacy_profile_migration import stage_closed_legacy_profile
+from core.protected_profile_backup import (
+    export_completed_stage,
+    restore_to_new_stage,
+    snapshot_completed_stage,
+)
 from core.protected_state_store import ProtectedStateStore
 from utils import DataStoreError
 
@@ -312,3 +318,154 @@ def test_windows_dpapi_migrated_audio_reopen(tmp_path: Path) -> None:
     identity = UUID(hex=snapshot.state["audio"]["audio/synthetic.wav"]["id"])
     assert reopened.read_audio(identity) == expected["audio/synthetic.wav"]
     _assert_source(source, expected)
+
+
+_PORTABLE_PASSWORD = "synthetic-only-recovery-password"
+
+
+def test_v2_portable_restore_under_independent_key(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    old_protector, new_protector = TestOnlyProtector(), TestOnlyProtector()
+    original = stage_closed_legacy_profile(source, stage, old_protector)
+    old_store = ProtectedStateStore(stage / "profile.ttstate", old_protector)
+    backup = tmp_path / "private.ttbackup"
+    export_completed_stage(old_store, backup, _PORTABLE_PASSWORD)
+    encrypted = backup.read_bytes()
+    assert encrypted.startswith(protected_backup._MAGIC_V2)
+    assert b"synthetic-private-" not in encrypted
+    assert b"synthetic.wav" not in encrypted
+    assert expected[".voice_metrics.key"].strip() not in encrypted
+    with pytest.raises(DataStoreError):
+        protected_backup.read_archive(backup, _PORTABLE_PASSWORD)
+    restored = tmp_path / "restored"
+    new = restore_to_new_stage(backup, restored, _PORTABLE_PASSWORD, new_protector)
+    new_store = ProtectedStateStore(restored / "profile.ttstate", new_protector)
+    assert new.profile_id != original.profile_id
+    assert new.state["audio"]["audio/synthetic.wav"]["id"] != (
+        original.state["audio"]["audio/synthetic.wav"]["id"]
+    )
+    assert snapshot_completed_stage(new_store) == expected
+    assert snapshot_completed_stage(old_store) == expected
+    with pytest.raises(DataStoreError):
+        ProtectedStateStore(restored / "profile.ttstate", old_protector).load()
+    for path in restored.rglob("*"):
+        if path.is_file():
+            assert b"synthetic-private-" not in path.read_bytes()
+    with pytest.raises(DataStoreError):
+        export_completed_stage(old_store, backup, _PORTABLE_PASSWORD)
+    with pytest.raises(DataStoreError):
+        restore_to_new_stage(backup, restored, _PORTABLE_PASSWORD, new_protector)
+    assert backup.read_bytes() == encrypted
+    assert new_store.load() == new
+    _assert_source(source, expected)
+
+
+def test_v1_archive_direct_protected_restore(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    expected = _legacy_source(source)
+    backup = tmp_path / "old.ttbackup"
+    backup.write_bytes(protected_backup.make_archive(source, _PORTABLE_PASSWORD))
+    destination = tmp_path / "restored"
+    protector = TestOnlyProtector()
+    restore_to_new_stage(backup, destination, _PORTABLE_PASSWORD, protector)
+    # V1 did not include the optional historic single-file JSON.
+    del expected["trans_tools_data.json"]
+    assert snapshot_completed_stage(
+        ProtectedStateStore(destination / "profile.ttstate", protector)
+    ) == expected
+    assert not (destination / "patient_profile.json").exists()
+
+
+def test_v2_wrong_password_and_tamper_no_destination(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    backup = tmp_path / "private.ttbackup"
+    export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    original = backup.read_bytes()
+    destination = tmp_path / "restore"
+    with pytest.raises(DataStoreError):
+        restore_to_new_stage(backup, destination, "incorrect-password", protector)
+    assert not destination.exists()
+    for damaged in (
+        original[:-1] + bytes([original[-1] ^ 1]),
+        protected_backup._MAGIC + original[len(protected_backup._MAGIC):],
+        original[:25],
+    ):
+        backup.write_bytes(damaged)
+        with pytest.raises(DataStoreError):
+            restore_to_new_stage(backup, destination, _PORTABLE_PASSWORD, protector)
+        assert not destination.exists()
+    assert snapshot_completed_stage(store) == expected
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["incomplete", "orphan", "missing", "corrupt", "catalog"])
+def test_unverified_stage_cannot_be_exported(tmp_path: Path, damage: str) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    initial = stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    obj = initial.state["audio"]["audio/synthetic.wav"]
+    folder = stage / "profile.ttstate.audio"
+    path = folder / (obj["id"] + ".ttaudio")
+    if damage == "incomplete":
+        initial.state["migration_complete"] = False
+        store.save(initial.state, expected_revision=initial.revision)
+    elif damage == "orphan":
+        store.write_audio(uuid4(), b"orphan", expected_revision=initial.revision)
+    elif damage == "missing":
+        path.unlink()
+    elif damage == "corrupt":
+        path.write_bytes(b"corrupt")
+    else:
+        obj["sha256"] = "0" * 64
+        store.save(initial.state, expected_revision=initial.revision)
+    backup = tmp_path / "private.ttbackup"
+    with pytest.raises(DataStoreError):
+        export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    assert not backup.exists()
+    _assert_source(source, expected)
+
+
+def test_v2_publication_failure_no_plaintext_or_overwrite(tmp_path: Path, monkeypatch) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = TestOnlyProtector()
+    stage_closed_legacy_profile(source, stage, protector)
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    backup = tmp_path / "private.ttbackup"
+
+    def fail(_source, _destination) -> None:
+        raise OSError("synthetic link failure")
+
+    monkeypatch.setattr(os, "link", fail)
+    with pytest.raises(DataStoreError):
+        export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    assert not backup.exists()
+    assert not list(tmp_path.glob(".tt-state-*.tmp"))
+    assert snapshot_completed_stage(store) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native current-user DPAPI integration")
+def test_windows_dpapi_portable_restore_reopen(tmp_path: Path) -> None:
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    expected = _legacy_source(source)
+    protector = WindowsUserKeyProtector()
+    original = stage_closed_legacy_profile(source, stage, protector)
+    backup = tmp_path / "private.ttbackup"
+    export_completed_stage(
+        ProtectedStateStore(stage / "profile.ttstate", protector), backup, _PORTABLE_PASSWORD
+    )
+    restored = tmp_path / "restored"
+    new = restore_to_new_stage(
+        backup, restored, _PORTABLE_PASSWORD, WindowsUserKeyProtector()
+    )
+    assert new.profile_id != original.profile_id
+    assert snapshot_completed_stage(
+        ProtectedStateStore(restored / "profile.ttstate", WindowsUserKeyProtector())
+    ) == expected
