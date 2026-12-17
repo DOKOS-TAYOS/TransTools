@@ -4,7 +4,7 @@ TransTools es una aplicacion de escritorio hecha con Python y Tkinter para lleva
 
 La idea del proyecto es sencilla: que una persona pueda guardar informacion util para su proceso sin depender de una cuenta online, sin subir audios a servicios externos y sin tener que repartirse entre varias herramientas pequenas.
 
-> **Proyecto archivado.** La version 0.2.2 es la version final de TransTools. El repositorio se conserva como referencia y no recibira mantenimiento ni nuevas funcionalidades.
+> **Estado del proyecto.** La version 0.2.2 es la ultima version publicada. El repositorio se ha reabierto para preparar una edicion de Microsoft Store y mejorar la privacidad local.
 
 ## Que es hoy la aplicacion
 
@@ -185,7 +185,7 @@ Si vienes de una version antigua que guardaba en `output/` dentro del proyecto, 
 
 ## Instalacion y arranque
 
-Version final **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores.
+Ultima version publicada **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores.
 
 ### Windows PowerShell
 
@@ -271,8 +271,10 @@ Variables mas importantes:
 | `SAVE_AUDIO` | Guardar audio por defecto | `false` |
 | `RECORD_DURATION_SEC` | Duracion de grabacion | `5` |
 | `LOG_LEVEL` | Nivel de detalle del log | `INFO` |
-| `LOG_FILE` | Fichero de log | `transtools.log` |
+| `LOG_FILE` | Fichero de log (vacio desactiva el guardado) | vacio |
 | `LOG_CONSOLE` | Tambien mostrar logs en consola | `true` |
+
+Las instalaciones nuevas no guardan audio ni escriben logs en disco por defecto. El usuario puede habilitar el guardado de audio en la configuracion o en cada grabacion, y el log persistente mediante `LOG_FILE` en `.env`. Los valores elegidos previamente en `.env` se conservan. Antes de compartir diagnosticos, utiliza datos ficticios y elimina cualquier informacion personal. Los archivos producidos anteriormente no se borran automaticamente.
 
 La configuracion tambien se puede cambiar desde la propia interfaz. Cuando se guarda desde la app, TransTools se reinicia para aplicar cambios.
 

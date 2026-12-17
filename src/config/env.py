@@ -84,6 +84,8 @@ def _validate_env_value(
             return False, default
 
     if cast_type is str:
+        if key == "LOG_FILE":
+            return True, str(value).strip()
         try:
             if not str(value).strip():
                 return False, default
@@ -98,7 +100,7 @@ ENV_SCHEMA: list[dict[str, Any]] = [
     {"key": "UI_THEME_MODE", "default": "dark", "cast_type": str, "options": ("dark", "light")},
     {"key": "UI_FONT_SIZE", "default": 16, "cast_type": int},
     {"key": "FILE_OUTPUT_DIR", "default": "output", "cast_type": str},
-    {"key": "SAVE_AUDIO", "default": True, "cast_type": bool},
+    {"key": "SAVE_AUDIO", "default": False, "cast_type": bool},
     {"key": "RECORD_DURATION_SEC", "default": 10, "cast_type": int},
     {
         "key": "LOG_LEVEL",
@@ -106,7 +108,7 @@ ENV_SCHEMA: list[dict[str, Any]] = [
         "cast_type": str,
         "options": ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     },
-    {"key": "LOG_FILE", "default": "transtools.log", "cast_type": str},
+    {"key": "LOG_FILE", "default": "", "cast_type": str},
     {"key": "LOG_CONSOLE", "default": True, "cast_type": bool},
 ]
 

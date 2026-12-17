@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Disable audio retention and persistent diagnostic logs by default for new configurations. Preserve explicitly configured values, including an empty `LOG_FILE` when saving settings.
+- Reopened development for privacy hardening and Microsoft Store preparation.
+
 ### Fixed
 
 - Replaced tkcalendar with native Tkinter date inputs and a monthly activity calendar, retaining ISO dates, optional blank values, Spanish/English navigation, and date-selection updates. Removed the GPL dependency and corrected its historical license attribution.
