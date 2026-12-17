@@ -624,10 +624,15 @@ class ProtectedProfileSelection:
         """
         selector = self._selector()
         selected, slot_id, profile_id = self._read_selection(selector)
+        store = self._stage(slot_id)
+        # A completed stage was published under an existing lock. A missing
+        # lock is evidence to review, not something startup should manufacture.
+        protected_state_store._check_path(store.lock_path)
+        if not store.lock_path.is_file():
+            raise DataStoreError("Selected protected profile lock is missing; review recovery.")
         plan = self._review_stage(slot_id)
         if plan.profile_id != profile_id or not plan.ready:
             raise DataStoreError("Selected protected profile identity or readiness differs.")
-        store = self._stage(slot_id)
         repository = ProtectedApplicationRepository(store)
         final = store.load()
         if (

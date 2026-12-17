@@ -49,6 +49,7 @@ from core.protected_profile_selection import (
     SelectionCondition,
 )
 from core.protected_repository import ProtectedApplicationRepository
+from core.protected_startup import ProtectedStartupRoute, prepare_protected_startup
 from core.protected_state_store import ProtectedSnapshot, ProtectedStateStore
 from core.service import AppService
 from core.types import VoiceAnalysisResult
@@ -2215,3 +2216,89 @@ def test_existing_only_lock_does_not_recreate_missing_history(tmp_path: Path) ->
         store.load(existing_lock_only=True)
     assert not store.lock_path.exists()
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("condition", "route"),
+    [
+        (
+            SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE,
+            ProtectedStartupRoute.REVIEW_NEW_SETUP,
+        ),
+        (SelectionCondition.MISSING_WITH_LOCK, ProtectedStartupRoute.REVIEW_MISSING_SELECTION),
+        (SelectionCondition.STRUCTURAL_DAMAGE, ProtectedStartupRoute.REVIEW_STRUCTURAL_DAMAGE),
+        (SelectionCondition.HISTORY_AMBIGUOUS, ProtectedStartupRoute.BLOCKED),
+        (SelectionCondition.UNRECOGNIZED_FORMAT, ProtectedStartupRoute.BLOCKED),
+        (SelectionCondition.AUTHENTICATION_OR_KEY_FAILURE, ProtectedStartupRoute.BLOCKED),
+        (SelectionCondition.AUTHENTICATED_INVALID_MARKER, ProtectedStartupRoute.BLOCKED),
+        (SelectionCondition.UNAVAILABLE, ProtectedStartupRoute.BLOCKED),
+    ],
+)
+def test_protected_startup_routes_never_open_without_authenticated_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    condition: SelectionCondition, route: ProtectedStartupRoute,
+) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    selection = ProtectedProfileSelection(root, TestOnlyProtector())
+    monkeypatch.setattr(selection, "inspect_selection", lambda: condition)
+
+    def unexpected_open() -> ProtectedApplicationRepository:
+        pytest.fail("A protected stage must not open for this condition.")
+
+    monkeypatch.setattr(selection, "open_selected", unexpected_open)
+    before = _registry_bytes(root)
+    result = prepare_protected_startup(selection)
+    assert result.route is route
+    assert result.condition is condition
+    assert result.repository is None
+    assert _registry_bytes(root) == before
+
+
+def test_protected_startup_opens_exact_ready_profile_without_initializing_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, source, first, _, protector, expected = _reselection_fixture(tmp_path)
+    selection = ProtectedProfileSelection(root, protector)
+
+    def unexpected_service(*args: object, **kwargs: object) -> None:
+        pytest.fail("Startup preparation must not initialize a service.")
+
+    monkeypatch.setattr(AppService, "__init__", unexpected_service)
+    before = _registry_bytes(root)
+    result = prepare_protected_startup(selection)
+    assert result.route is ProtectedStartupRoute.READY
+    assert result.condition is SelectionCondition.AUTHENTICATED_MARKER
+    assert result.repository is not None
+    assert result.repository.load() == selection.open_selected().load()
+    assert selection._stage(first).load().state["migration_complete"] is True
+    assert "repository=" not in repr(result)
+    assert _registry_bytes(root) == before
+    _assert_source(source, expected)
+
+
+@pytest.mark.parametrize("damage", ["state", "lock", "slot", "changed-selection"])
+def test_protected_startup_refuses_unavailable_selected_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    root, source, first, _, protector, expected = _reselection_fixture(tmp_path)
+    selection = ProtectedProfileSelection(root, protector)
+    stage = selection._stage(first)
+    if damage == "state":
+        stage.path.write_bytes(b"synthetic-damaged-stage")
+    elif damage == "lock":
+        stage.lock_path.unlink()
+    elif damage == "slot":
+        stage.path.parent.rename(stage.path.parent.with_name(uuid4().hex))
+    else:
+        def changed_selection() -> ProtectedApplicationRepository:
+            raise DataStoreError("synthetic-private-exception")
+        monkeypatch.setattr(selection, "open_selected", changed_selection)
+    before = _registry_bytes(root)
+    result = prepare_protected_startup(selection)
+    assert result.route is ProtectedStartupRoute.SELECTED_STAGE_UNAVAILABLE
+    assert result.condition is SelectionCondition.AUTHENTICATED_MARKER
+    assert result.repository is None
+    assert "synthetic-private-exception" not in repr(result)
+    assert _registry_bytes(root) == before
+    _assert_source(source, expected)
