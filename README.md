@@ -28,12 +28,14 @@ Hoy cubre estas areas:
 
 En el primer arranque la app abre un onboarding obligatorio de 3 pasos. Ahi se puede guardar:
 
-- nombre de pila
+- nombre o alias
 - proxima medicacion
 - frecuencia de medicacion
 - dosis habitual
 - proxima consulta medica
 - proxima consulta de psicologia o especialista
+
+Los datos de salud son opcionales; no es necesario usar tu nombre real. Los archivos locales del perfil activo no estan cifrados integramente. Las copias protegidas con contrasena son independientes del perfil activo.
 
 Si se cierra ese onboarding sin completarlo, la aplicacion tambien se cierra. La intencion es que el perfil local quede inicializado desde el principio.
 
@@ -43,13 +45,13 @@ Salvo la grabacion de voz, los demas registros trabajan con la fecha que elijas 
 
 #### Registro de voz
 
-- Graba desde el microfono del equipo.
-- Analiza el audio localmente.
-- Guarda energia y metricas automaticas de estado de animo.
-- Cifra localmente las metricas sensibles de tono.
-- Puede guardar el WAV si asi se configura o se marca en esa grabacion.
+- Solicita confirmacion antes de activar el microfono; se puede cancelar sin grabar.
+- Permite elegir por separado si analizar y anadir metricas al historial o conservar el WAV.
+- Solo analiza localmente cuando se solicita guardar metricas. Los indicadores automaticos de animo son aproximaciones acusticas, no mediciones del estado emocional ni diagnosticos.
+- Cifra localmente las metricas sensibles de tono; el resto del perfil activo no esta cifrado integramente.
+- Si solo se conserva el WAV, no se crea una entrada de historial y se muestra la ruta del archivo al terminar. Las grabaciones permanecen en la carpeta local de audio.
 
-Importante: en la interfaz actual la grabacion de voz se registra siempre para el dia de hoy.
+Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajuste de audio solo preselecciona la opcion de conservar el WAV, sin omitir la confirmacion.
 
 #### Registro de medicacion
 

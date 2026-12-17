@@ -13,11 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Confirm microphone activation for each recording and offer separate opt-in choices for local analysis/history and WAV retention. WAV-only mode does not analyze or create a history entry. Explain limits of local encryption and acoustic mood indicators before recording, and allow a nickname in onboarding.
 - Disable audio retention and persistent diagnostic logs by default for new configurations. Preserve explicitly configured values, including an empty `LOG_FILE` when saving settings.
 - Reopened development for privacy hardening and Microsoft Store preparation.
 
 ### Fixed
 
+- Do not persist medication dose or frequency entered in onboarding when the optional medication setup is unchecked.
 - Delete legacy single-file profile history and report audio-directory deletion failures instead of silently reporting success.
 - Replaced tkcalendar with native Tkinter date inputs and a monthly activity calendar, retaining ISO dates, optional blank values, Spanish/English navigation, and date-selection updates. Removed the GPL dependency and corrected its historical license attribution.
 
