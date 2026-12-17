@@ -1,0 +1,240 @@
+"""Durable, isolated protected profile-state storage.
+
+Not connected to AppService, legacy imports or the UI yet. All writes are
+ciphertext; a wrapped key and the authenticated state share one versioned file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+from uuid import UUID, uuid4
+
+from core.active_profile_crypto import (
+    MAX_PLAINTEXT_BYTES,
+    MAX_WRAPPED_KEY_BYTES,
+    generate_profile_key,
+    open_profile_data,
+    seal_profile_data,
+)
+from utils import DataStoreError
+
+_MAGIC = b"TTPS\x01"
+_PREFIX = struct.Struct(">5s16sI")
+_MAX_CONTAINER = _PREFIX.size + MAX_WRAPPED_KEY_BYTES + MAX_PLAINTEXT_BYTES + 64
+_LOCK_SECONDS = 2.0
+
+
+class ProfileKeyProtector(Protocol):
+    """Platform-specific key protection, explicitly provided by the caller."""
+
+    def wrap(self, key: bytes) -> bytes: ...
+
+    def unwrap(self, wrapped: bytes) -> bytes: ...
+
+
+@dataclass(frozen=True)
+class ProtectedSnapshot:
+    """Decrypted in-memory state and its opaque compare-and-swap revision."""
+
+    profile_id: UUID
+    revision: str
+    state: dict[str, Any]
+
+
+def _revision(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _serialize(state: dict[str, Any]) -> bytes:
+    if not isinstance(state, dict):
+        raise DataStoreError("Protected state must be a JSON object.")
+    try:
+        # Never deliberately convert unsupported values into text.
+        return json.dumps(state, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        raise DataStoreError("Protected state could not be serialized.") from exc
+
+
+def _reject_constant(_value: str) -> None:
+    raise ValueError("Non-finite JSON constant")
+
+
+def _deserialize(data: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        if not isinstance(value, dict):
+            raise ValueError("Expected object")
+        return value
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise DataStoreError("Invalid authenticated profile state.") from exc
+
+
+def _container(profile_id: UUID, wrapped: bytes, envelope: bytes) -> bytes:
+    if not 0 < len(wrapped) <= MAX_WRAPPED_KEY_BYTES:
+        raise DataStoreError("Invalid wrapped profile key.")
+    return _PREFIX.pack(_MAGIC, profile_id.bytes, len(wrapped)) + wrapped + envelope
+
+
+def _split(data: bytes) -> tuple[UUID, bytes, bytes]:
+    if not _PREFIX.size < len(data) <= _MAX_CONTAINER:
+        raise DataStoreError("Invalid or oversized protected profile container.")
+    magic, identity, wrapped_size = _PREFIX.unpack_from(data)
+    if magic != _MAGIC or not 0 < wrapped_size <= MAX_WRAPPED_KEY_BYTES:
+        raise DataStoreError("Unrecognized protected profile container.")
+    offset = _PREFIX.size + wrapped_size
+    if offset >= len(data):
+        raise DataStoreError("Incomplete protected profile container.")
+    return UUID(bytes=identity), data[_PREFIX.size:offset], data[offset:]
+
+
+def _check_path(path: Path) -> None:
+    """Do not intentionally follow a symlink, junction or non-file state path."""
+    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
+        raise DataStoreError("Unsafe protected profile path.")
+
+
+@contextmanager
+def _exclusive_lock(path: Path) -> Iterator[None]:
+    """Cooperative OS lock with bounded wait; lock file is never removed.
+
+    File locks are released by the OS on process exit. Do not use existence of
+    the non-sensitive lock file as a lock, or delete it after release.
+    """
+    _check_path(path)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise DataStoreError("Protected profile lock could not be opened.") from exc
+    locked = False
+    try:
+        deadline = time.monotonic() + _LOCK_SECONDS
+        while not locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise DataStoreError("Protected profile is locked; retry later.") from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        # Closing the descriptor releases the native lock, even on failure.
+        os.close(fd)
+
+
+def _write_ciphertext(path: Path, content: bytes, *, create: bool) -> None:
+    """Flush ciphertext to a sibling temporary file and publish atomically.
+
+    Initial publication uses a hard link to avoid overwriting an existing file,
+    even if a non-cooperating process creates it. Unsupported filesystems fail
+    closed. Subsequent replacement requires the cooperative lock/revision check.
+    """
+    temp: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".tt-state-", suffix=".tmp", dir=path.parent)
+        temp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create:
+            os.link(temp, path)
+        else:
+            os.replace(temp, path)
+    except OSError as exc:
+        raise DataStoreError("Protected profile write failed; preserve existing data.") from exc
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                # Any leftover temporary file contains authenticated ciphertext only.
+                pass
+
+
+class ProtectedStateStore:
+    """Explicit create/load/save; no implicit bootstrapping or replacement key."""
+
+    def __init__(self, path: Path, protector: ProfileKeyProtector) -> None:
+        self.path = path.absolute()
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
+        self.protector = protector
+
+    def _read(self) -> bytes:
+        _check_path(self.path)
+        try:
+            with self.path.open("rb") as stream:
+                data = stream.read(_MAX_CONTAINER + 1)
+        except OSError as exc:
+            raise DataStoreError(
+                "Protected profile could not be read; recover from backup."
+            ) from exc
+        if len(data) > _MAX_CONTAINER:
+            raise DataStoreError("Protected profile exceeds the supported size.")
+        return data
+
+    def _open(self, data: bytes) -> tuple[ProtectedSnapshot, bytes, bytes]:
+        identity, wrapped, envelope = _split(data)
+        key = self.protector.unwrap(wrapped)
+        plain = open_profile_data(key, envelope, purpose="state", object_id=identity)
+        return ProtectedSnapshot(identity, _revision(data), _deserialize(plain)), key, wrapped
+
+    def create(self, state: dict[str, Any]) -> ProtectedSnapshot:
+        """Create a new state only at an explicitly chosen absent path."""
+        # Parent creation is a separate caller decision, not a recovery action.
+        with _exclusive_lock(self.lock_path):
+            _check_path(self.path)
+            if self.path.exists():
+                raise DataStoreError("Protected profile already exists; refusing to overwrite.")
+            identity = uuid4()
+            plain = _serialize(state)
+            key = generate_profile_key()
+            wrapped = self.protector.wrap(key)
+            envelope = seal_profile_data(key, plain, purpose="state", object_id=identity)
+            data = _container(identity, wrapped, envelope)
+            snapshot, _, _ = self._open(data)
+            if snapshot.state != state:
+                raise DataStoreError("Protected state roundtrip was not lossless.")
+            _write_ciphertext(self.path, data, create=True)
+            return snapshot
+
+    def load(self) -> ProtectedSnapshot:
+        """Load an authentic existing state without modifying its bytes."""
+        with _exclusive_lock(self.lock_path):
+            snapshot, _, _ = self._open(self._read())
+            return snapshot
+
+    def save(self, state: dict[str, Any], *, expected_revision: str) -> ProtectedSnapshot:
+        """Compare-and-swap a complete state; stale writers cannot overwrite it."""
+        with _exclusive_lock(self.lock_path):
+            original = self._read()
+            snapshot, key, wrapped = self._open(original)
+            if snapshot.revision != expected_revision:
+                raise DataStoreError("Protected profile changed; reload before saving.")
+            envelope = seal_profile_data(
+                key, _serialize(state), purpose="state", object_id=snapshot.profile_id
+            )
+            data = _container(snapshot.profile_id, wrapped, envelope)
+            updated, _, _ = self._open(data)
+            if updated.state != state:
+                raise DataStoreError("Protected state roundtrip was not lossless.")
+            _write_ciphertext(self.path, data, create=False)
+            return updated
