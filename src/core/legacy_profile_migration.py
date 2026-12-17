@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -21,7 +21,8 @@ from utils import DataStoreError
 
 _REQUIRED = ("patient_profile.json", "patient_history.json", ".voice_metrics.key")
 _LEGACY = "trans_tools_data.json"
-_MAX_FILES = 4000
+MAX_MANAGED_FILES = 4000
+AUDIO_REFERENCE_PREFIX = "ttaudio:"
 _SAFE_AUDIO = re.compile(r"[A-Za-z0-9_.-]{1,120}\.wav\Z", re.IGNORECASE)
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
@@ -69,7 +70,7 @@ def _snapshot(source: Path) -> dict[str, bytes]:
             if not valid_managed_name("audio/" + path.name):
                 raise DataStoreError("Unsupported legacy audio filename; preserve the source.")
             items.append("audio/" + path.name)
-            if len(items) > _MAX_FILES:
+            if len(items) > MAX_MANAGED_FILES:
                 raise DataStoreError("Legacy profile has too many managed files.")
     if len({name.casefold() for name in items}) != len(items):
         raise DataStoreError("Legacy profile has conflicting managed filenames.")
@@ -105,7 +106,7 @@ def _parse_object(text: str) -> dict[str, Any]:
 def validate_legacy_snapshot(snapshot: dict[str, bytes]) -> dict[str, str]:
     """Validate bounded logical names, documents and tone tokens without disk writes."""
     if (
-        len(snapshot) > _MAX_FILES
+        len(snapshot) > MAX_MANAGED_FILES
         or not set(_REQUIRED).issubset(snapshot)
         or any(not isinstance(name, str) or not valid_managed_name(name)
                or not isinstance(data, bytes) for name, data in snapshot.items())
@@ -143,6 +144,24 @@ def validate_legacy_snapshot(snapshot: dict[str, bytes]) -> dict[str, str]:
         ) from exc
 
 
+def check_logical_audio_references(
+    documents: dict[str, str], audio_names: Iterable[str]
+) -> None:
+    """Check managed logical references; never resolve a historical filesystem path."""
+    names = set(audio_names)
+    history = _parse_object(documents["patient_history.json"])
+    for row in history["records"].get("voice", []):
+        reference = row.get("audio_saved_path")
+        if reference is None:
+            continue
+        if not isinstance(reference, str):
+            raise DataStoreError("Invalid voice audio reference.")
+        if reference.startswith(AUDIO_REFERENCE_PREFIX):
+            name = reference[len(AUDIO_REFERENCE_PREFIX):]
+            if not name.startswith("audio/") or not valid_managed_name(name) or name not in names:
+                raise DataStoreError("Unresolved protected audio reference.")
+
+
 def _stage_snapshot(
     snapshot: dict[str, bytes],
     destination: Path,
@@ -151,6 +170,7 @@ def _stage_snapshot(
 ) -> ProtectedSnapshot:
     """Encrypt a validated logical snapshot at an absent path, never replace."""
     documents = validate_legacy_snapshot(snapshot)
+    check_logical_audio_references(documents, snapshot)
     try:
         destination = destination.expanduser().absolute()
         if _exists(destination):

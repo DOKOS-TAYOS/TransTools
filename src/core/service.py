@@ -620,6 +620,42 @@ class AppService:
             audio_saved_path: Optional path to persisted WAV.
         """
         state = self.repository.load()
+        state["records"]["voice"].append(
+            self._voice_record(target_date, analysis, mood_self, audio_saved_path)
+        )
+        self.repository.save(state)
+
+    @property
+    def uses_protected_storage(self) -> bool:
+        """Whether this explicitly supplied service has a protected repository."""
+        return isinstance(self.repository, ProtectedApplicationRepository)
+
+    def add_protected_recording(
+        self,
+        *,
+        target_date: date,
+        audio_wav: bytes,
+        analysis: VoiceAnalysisResult | None = None,
+        mood_self: dict[str, float] | None = None,
+    ) -> str:
+        """Retain WAV bytes and optionally metrics, without writing a plaintext file."""
+        if not isinstance(self.repository, ProtectedApplicationRepository):
+            raise DataStoreError("Protected recording requires a protected repository.")
+        voice = (
+            self._voice_record(target_date, analysis, mood_self, None)
+            if analysis is not None
+            else None
+        )
+        return self.repository.append_recording(audio_wav, voice)
+
+    def _voice_record(
+        self,
+        target_date: date,
+        analysis: VoiceAnalysisResult,
+        mood_self: dict[str, float] | None,
+        audio_saved_path: str | None,
+    ) -> dict[str, Any]:
+        """Build one voice record without storing it."""
         mood_auto = {
             "happy": float((analysis.mood + [0, 0, 0])[0]),
             "sad": float((analysis.mood + [0, 0, 0])[1]),
@@ -632,19 +668,16 @@ class AppService:
             "pitch_max_hz": float(analysis.pitch_max_hz),
         }
         encrypted = self.privacy.encrypt_metrics(sensitive)
-        state["records"]["voice"].append(
-            {
-                "id": uuid4().hex,
-                "recorded_at": utc_now_iso(),
-                "target_date": target_date.isoformat(),
-                "energy_rms": float(analysis.energy_rms),
-                "mood_auto": mood_auto,
-                "mood_self": mood_self,
-                "tone_encrypted": encrypted,
-                "audio_saved_path": self._normalize_optional_text(audio_saved_path),
-            }
-        )
-        self.repository.save(state)
+        return {
+            "id": uuid4().hex,
+            "recorded_at": utc_now_iso(),
+            "target_date": target_date.isoformat(),
+            "energy_rms": float(analysis.energy_rms),
+            "mood_auto": mood_auto,
+            "mood_self": mood_self,
+            "tone_encrypted": encrypted,
+            "audio_saved_path": self._normalize_optional_text(audio_saved_path),
+        }
 
     @staticmethod
     def _sort_rows(

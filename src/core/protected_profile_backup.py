@@ -11,6 +11,8 @@ from uuid import UUID
 
 from core.active_profile_crypto import MAX_PLAINTEXT_BYTES
 from core.legacy_profile_migration import (
+    MAX_MANAGED_FILES,
+    check_logical_audio_references,
     stage_authenticated_snapshot,
     valid_managed_name,
     validate_legacy_snapshot,
@@ -68,7 +70,7 @@ def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
         ):
             raise DataStoreError("Only completed legacy-snapshot stages can be backed up.")
         documents, audio = state["documents"], state["audio"]
-        if len(documents) + len(audio) > 4000:
+        if len(documents) + len(audio) > MAX_MANAGED_FILES:
             raise DataStoreError("Protected stage has too many managed files.")
         contents: dict[str, bytes] = {}
         for name, value in documents.items():
@@ -78,7 +80,8 @@ def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
             ):
                 raise DataStoreError("Invalid protected document catalog.")
             contents[name] = value.encode("utf-8")
-        validate_legacy_snapshot(contents)
+        checked = validate_legacy_snapshot(contents)
+        check_logical_audio_references(checked, audio)
         remaining = MAX_PLAINTEXT_BYTES - sum(len(value) for value in contents.values())
         identities: dict[str, UUID] = {}
         expected: set[str] = set()

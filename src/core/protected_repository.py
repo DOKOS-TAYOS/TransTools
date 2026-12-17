@@ -1,20 +1,30 @@
 """Explicit application adapter for isolated completed protected stages.
 
-Not the default repository. Audio attachment mutation and activation are not supported.
+Not the default repository. Legacy reference remapping and activation remain separate.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
+import wave
 from copy import deepcopy
+from io import BytesIO
 from typing import Any
+from uuid import UUID, uuid4
 
 from core.active_profile_crypto import MAX_PLAINTEXT_BYTES
-from core.legacy_profile_migration import validate_legacy_snapshot
+from core.legacy_profile_migration import (
+    AUDIO_REFERENCE_PREFIX,
+    MAX_MANAGED_FILES,
+    check_logical_audio_references,
+    validate_legacy_snapshot,
+)
 from core.privacy import InMemoryVoicePrivacyService
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_state_store import ProtectedSnapshot, ProtectedStateStore
-from core.repository import normalize_history, normalize_profile, split_state
+from core.repository import SCHEMA_VERSION, normalize_history, normalize_profile, split_state
 from utils import DataStoreError
 
 _PROFILE = "patient_profile.json"
@@ -46,11 +56,13 @@ def _documents(snapshot: ProtectedSnapshot) -> dict[str, str]:
         if not isinstance(name, str) or name.startswith("audio/") or not isinstance(value, str):
             raise DataStoreError("Invalid protected document catalog.")
         documents[name] = value.encode("utf-8")
-    return validate_legacy_snapshot(documents)
+    checked = validate_legacy_snapshot(documents)
+    _check_documents(checked, state["audio"])
+    return checked
 
 
 def _audio_references(history: dict[str, Any]) -> list[tuple[Any, Any]]:
-    """Preserve existing references exactly until the audio transaction is integrated."""
+    """Keep existing references unchanged during ordinary application edits."""
     return [
         (row.get("id"), row["audio_saved_path"])
         for row in history["records"].get("voice", [])
@@ -58,11 +70,53 @@ def _audio_references(history: dict[str, Any]) -> list[tuple[Any, Any]]:
     ]
 
 
+def _check_documents(documents: dict[str, str], catalog: dict[str, Any]) -> None:
+    """Reject future/unsupported schema versions and dangling protected references."""
+    for name in (_PROFILE, _HISTORY):
+        document = json.loads(documents[name])
+        if "schema_version" in document and (
+            type(document["schema_version"]) is not int
+            or document["schema_version"] != SCHEMA_VERSION
+        ):
+            raise DataStoreError("Unsupported protected document version; preserve the stage.")
+    check_logical_audio_references(documents, catalog)
+
+
+def _check_update(documents: dict[str, str], catalog: dict[str, Any]) -> None:
+    """Enforce the existing portable snapshot bounds after every update."""
+    encoded = {name: value.encode("utf-8") for name, value in documents.items()}
+    validate_legacy_snapshot(encoded)
+    _check_documents(documents, catalog)
+    if (
+        len(documents) + len(catalog) > MAX_MANAGED_FILES
+        or sum(len(value) for value in encoded.values())
+        + sum(entry["bytes"] for entry in catalog.values()) > MAX_PLAINTEXT_BYTES
+    ):
+        raise DataStoreError("Protected logical snapshot exceeds the size or file-count limit.")
+
+
+def _validate_recorded_wav(data: bytes) -> None:
+    """Accept bounded complete PCM WAV bytes, never a path or a temporary file."""
+    if not isinstance(data, bytes) or len(data) > MAX_PLAINTEXT_BYTES:
+        raise DataStoreError("Invalid or oversized protected recording.")
+    try:
+        with wave.open(BytesIO(data), "rb") as wav:
+            frames = wav.getnframes()
+            expected = frames * wav.getnchannels() * wav.getsampwidth()
+            if (
+                frames <= 0 or wav.getframerate() <= 0 or expected > len(data)
+                or len(wav.readframes(frames)) != expected
+            ):
+                raise ValueError("Incomplete recording")
+    except (wave.Error, EOFError, ValueError, OSError, struct.error) as exc:
+        raise DataStoreError("Protected recording is not a complete PCM WAV.") from exc
+
+
 class ProtectedApplicationRepository:
     """Read/write application records in an explicitly selected encrypted stage.
 
     Construction verifies the full completed-stage inventory with closed writers.
-    No plaintext fallback, default profile lookup, audio path resolution or activation.
+    No plaintext fallback, default profile lookup, legacy path resolution or activation.
     """
 
     def __init__(self, store: ProtectedStateStore) -> None:
@@ -75,8 +129,11 @@ class ProtectedApplicationRepository:
         self._key = _documents(initial)[_KEY]
         self._audio = deepcopy(initial.state["audio"])
         self._owner = object()
+        self._requires_reopen = False
 
     def _open(self) -> tuple[ProtectedSnapshot, dict[str, str]]:
+        if self._requires_reopen:
+            raise DataStoreError("Protected recording must be inspected; reopen the stage.")
         snapshot = self._store.load()
         documents = _documents(snapshot)
         if (
@@ -119,17 +176,75 @@ class ProtectedApplicationRepository:
             documents[_HISTORY] = json.dumps(
                 {**original_history, **history}, ensure_ascii=False, allow_nan=False, indent=2
             )
-            encoded = {name: value.encode("utf-8") for name, value in documents.items()}
-            validate_legacy_snapshot(encoded)
-            if (
-                sum(len(value) for value in encoded.values())
-                + sum(entry["bytes"] for entry in self._audio.values())
-                > MAX_PLAINTEXT_BYTES
-            ):
-                raise DataStoreError("Protected logical snapshot exceeds the size limit.")
+            _check_update(documents, self._audio)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             raise DataStoreError("Invalid protected application update.") from exc
         self._store.save(
             {**snapshot.state, "documents": documents}, expected_revision=snapshot.revision
         )
         # The loaded input is deliberately single-use; reload for a second edit.
+
+    def append_recording(self, wav: bytes, voice_record: dict[str, Any] | None = None) -> str:
+        """Commit a WAV, optionally with its associated voice record, as one operation.
+
+        An audio-only choice does not rewrite either document. Logical references
+        survive portable restoration, which generates new local audio object UUIDs.
+        """
+        _validate_recorded_wav(wav)
+        snapshot, documents = self._open()
+        object_id = uuid4()
+        name = f"audio/recording_{uuid4().hex}.wav"
+        reference = AUDIO_REFERENCE_PREFIX + name
+        catalog: dict[str, Any] = deepcopy(self._audio)
+        if name.casefold() in {item.casefold() for item in catalog}:
+            raise DataStoreError("Protected recording name already exists.")
+        catalog[name] = {
+            "id": object_id.hex,
+            "bytes": len(wav),
+            "sha256": hashlib.sha256(wav).hexdigest(),
+        }
+        if voice_record is not None:
+            history = json.loads(documents[_HISTORY])
+            records = history["records"].setdefault("voice", [])
+            records.append({**voice_record, "audio_saved_path": reference})
+            try:
+                documents[_HISTORY] = json.dumps(
+                    history, ensure_ascii=False, allow_nan=False, indent=2
+                )
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise DataStoreError("Invalid protected voice update.") from exc
+        _check_update(documents, catalog)
+        try:
+            self._store.save_with_audio(
+                {**snapshot.state, "documents": documents, "audio": catalog},
+                object_id,
+                wav,
+                expected_revision=snapshot.revision,
+            )
+        except BaseException:
+            self._requires_reopen = True
+            raise
+        self._audio = catalog
+        return reference
+
+    def list_audio_references(self) -> list[str]:
+        """List logical managed audio references, including audio-only recordings."""
+        self._open()
+        return [AUDIO_REFERENCE_PREFIX + name for name in sorted(self._audio)]
+
+    def read_recording(self, reference: str) -> bytes:
+        """Read a managed logical reference in memory; never interpret it as a path."""
+        if not isinstance(reference, str) or not reference.startswith(AUDIO_REFERENCE_PREFIX):
+            raise DataStoreError("A protected audio reference is required.")
+        snapshot, _ = self._open()
+        name = reference[len(AUDIO_REFERENCE_PREFIX):]
+        if name not in self._audio:
+            raise DataStoreError("Protected recording is unavailable.")
+        entry = self._audio[name]
+        data = self._store.read_audio(UUID(hex=entry["id"]), expected_revision=snapshot.revision)
+        if (
+            len(data) != entry["bytes"]
+            or hashlib.sha256(data).hexdigest() != entry["sha256"]
+        ):
+            raise DataStoreError("Protected recording differs from its catalog.")
+        return data
