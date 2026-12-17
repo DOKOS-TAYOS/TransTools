@@ -1423,3 +1423,142 @@ def test_selection_refuses_legacy_root_and_no_implicit_creation(tmp_path: Path) 
         assert not (root / SELECTION_FILE).exists()
     assert not (tmp_path / "missing").exists()
     _assert_source(source, expected)
+
+
+def test_fresh_protected_stage_onboarding_and_portable_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    source = tmp_path / "unrelated-legacy"
+    original = _legacy_source(source)
+    protector, slot = TestOnlyProtector(), uuid4()
+    registry = ProtectedProfileSelection(root, protector)
+
+    def unexpected_key_file(_self: VoicePrivacyService, *_args, **_kwargs) -> None:
+        pytest.fail("Fresh protected setup must not create a plaintext voice key.")
+
+    monkeypatch.setattr(VoicePrivacyService, "__init__", unexpected_key_file)
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(slot, confirmed=False)
+    assert not list((root / SLOTS_DIRECTORY).iterdir())
+    plan = registry.stage_fresh_initial(slot, confirmed=True)
+    assert plan.ready and not plan.inventory
+    assert not (root / SELECTION_FILE).exists()
+    with pytest.raises(DataStoreError):
+        registry.open_selected()
+    stage = root / SLOTS_DIRECTORY / slot.hex
+    store = ProtectedStateStore(stage / "profile.ttstate", protector)
+    documents = snapshot_completed_stage(store)
+    assert set(documents) == {
+        "patient_profile.json", "patient_history.json", ".voice_metrics.key"
+    }
+    assert not json.loads(documents["patient_profile.json"])["profile"]["onboarding_completed"]
+    assert json.loads(documents["patient_history.json"])["records"]["voice"] == []
+    key = documents[".voice_metrics.key"]
+    assert key != original[".voice_metrics.key"].strip()
+    assert Fernet(key).decrypt(Fernet(key).encrypt(b"synthetic")) == b"synthetic"
+    before = store.path.read_bytes()
+    assert key not in before
+    assert registry.review_initial(slot) == plan
+    registry.select_initial(plan, confirmed=True)
+    service = AppService(
+        repository=registry.open_selected(), contacts_path=tmp_path / "contacts.json",
+    )
+    assert service.needs_onboarding()
+    service.complete_onboarding("synthetic-fresh-name")
+    reopened = AppService(
+        repository=registry.open_selected(), contacts_path=tmp_path / "contacts.json",
+    )
+    assert not reopened.needs_onboarding()
+    assert reopened.get_state()["profile"]["first_name"] == "synthetic-fresh-name"
+    assert b"synthetic-fresh-name" not in store.path.read_bytes()
+    assert not list(root.rglob("*.json"))
+    assert not list(root.rglob(".voice_metrics.key"))
+    assert not list(root.rglob("*.wav"))
+    backup = tmp_path / "fresh.ttbackup"
+    export_completed_stage(store, backup, _PORTABLE_PASSWORD)
+    other = TestOnlyProtector()
+    restored = tmp_path / "restored-fresh"
+    result = restore_to_new_stage(backup, restored, _PORTABLE_PASSWORD, other)
+    assert result.profile_id != plan.profile_id
+    assert snapshot_completed_stage(
+        ProtectedStateStore(restored / "profile.ttstate", other)
+    ) == snapshot_completed_stage(store)
+    _assert_source(source, original)
+
+
+@pytest.mark.parametrize("existing", ["slot", "selector", "lock", "unexpected"])
+def test_fresh_protected_stage_requires_pristine_registry(
+    tmp_path: Path, existing: str,
+) -> None:
+    root = tmp_path / "registry"
+    slots = root / SLOTS_DIRECTORY
+    slots.mkdir(parents=True)
+    if existing == "slot":
+        old = slots / uuid4().hex
+        old.mkdir()
+        old /= "profile.ttstate"
+    elif existing == "selector":
+        old = root / SELECTION_FILE
+    elif existing == "lock":
+        old = root / (SELECTION_FILE + ".lock")
+    else:
+        old = root / "legacy.json"
+    old.write_bytes(b"synthetic-preserved")
+    before = tuple(root.rglob("*"))
+    registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(uuid4(), confirmed=True)
+    assert old.read_bytes() == b"synthetic-preserved"
+    assert set(root.rglob("*")) == set(before)
+
+
+def test_fresh_stage_failed_publication_never_retries_or_selects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "registry"
+    slots = root / SLOTS_DIRECTORY
+    slots.mkdir(parents=True)
+    registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    slot = uuid4()
+
+    def fail(_source, _destination) -> None:
+        raise OSError("synthetic link failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", fail)
+        with pytest.raises(DataStoreError):
+            registry.stage_fresh_initial(slot, confirmed=True)
+    assert (slots / slot.hex).is_dir()
+    assert not (root / SELECTION_FILE).exists()
+    before = set(root.rglob("*"))
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(uuid4(), confirmed=True)
+    assert set(root.rglob("*")) == before
+    assert not list(root.rglob("*.json"))
+    assert not list(root.rglob(".voice_metrics.key"))
+
+
+def test_concurrent_fresh_stage_same_slot_never_overwrites(tmp_path: Path) -> None:
+    root = tmp_path / "registry"
+    slots = root / SLOTS_DIRECTORY
+    slots.mkdir(parents=True)
+    registry = ProtectedProfileSelection(root, TestOnlyProtector())
+    slot = uuid4()
+    barrier = Barrier(2)
+
+    def attempt(_index: int) -> bool:
+        barrier.wait(timeout=10)
+        try:
+            registry.stage_fresh_initial(slot, confirmed=True)
+            return True
+        except DataStoreError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, range(2)))
+    assert results.count(True) == 1
+    assert {path.name for path in slots.iterdir()} == {slot.hex}
+    assert registry.review_initial(slot).ready
+    assert not (root / SELECTION_FILE).exists()
