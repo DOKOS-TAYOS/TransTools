@@ -1,4 +1,4 @@
-"""Password-protected portable profile archives (version 1).
+"""Password-protected portable profile archives (versions 1 and 2).
 
 The complete ZIP payload, including filenames and the old voice key, is
 authenticated and encrypted. Fixed KDF parameters prevent untrusted archives
@@ -19,9 +19,11 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from core.legacy_profile_migration import valid_managed_name, validate_legacy_snapshot
 from utils import DataStoreError
 
 _MAGIC = b"TRANSTOOLS-BACKUP\x01"
+_MAGIC_V2 = b"TRANSTOOLS-BACKUP\x02"
 _SALT_SIZE = 16
 _NONCE_SIZE = 12
 _HEADER_SIZE = len(_MAGIC) + _SALT_SIZE + _NONCE_SIZE
@@ -39,7 +41,7 @@ _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.-]{1,120}\Z")
 
 
 def _key(password: str, salt: bytes) -> bytes:
-    """Derive a key with the fixed version-1 scrypt parameters."""
+    """Derive a key with the fixed v1/v2 scrypt parameters."""
     if not password or len(password) > 1024:
         raise DataStoreError("La contraseña está vacía o es demasiado larga.")
     return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password.encode("utf-8"))
@@ -60,7 +62,7 @@ def _safe_name(name: str) -> bool:
 
 
 def _read_bounded(path: Path, limit: int) -> bytes:
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink() or path.is_junction() or not path.is_file():
         raise DataStoreError("La copia contiene un archivo no regular o enlace simbólico.")
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
@@ -93,20 +95,60 @@ def make_archive(source: Path, password: str) -> bytes:
             data = _read_bounded(path, remaining)
             remaining -= len(data)
             archive.writestr(name, data)
-    payload = buffer.getvalue()
+    return _encrypt_payload(buffer.getvalue(), password, _MAGIC)
+
+
+def make_portable_archive(contents: dict[str, bytes], password: str) -> bytes:
+    """Encode a validated completed-stage logical snapshot as version 2."""
+    if len(password) < 12:
+        raise DataStoreError("Usa una contraseña de al menos 12 caracteres.")
+    validate_legacy_snapshot(contents)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, value in sorted(contents.items()):
+            archive.writestr(name, value)
+    return _encrypt_payload(buffer.getvalue(), password, _MAGIC_V2)
+
+
+def _encrypt_payload(payload: bytes, password: str, magic: bytes) -> bytes:
     if len(payload) > _MAX_ARCHIVE_BYTES:
         raise DataStoreError("La copia protegida supera el límite de tamaño.")
     salt = os.urandom(_SALT_SIZE)
     nonce = os.urandom(_NONCE_SIZE)
-    header = _MAGIC + salt + nonce
+    header = magic + salt + nonce
     return header + AESGCM(_key(password, salt)).encrypt(nonce, payload, header)
 
 
 def read_archive(path: Path, password: str) -> dict[str, bytes]:
     """Authenticate and validate the entire archive before any local restore."""
-    data = _read_bounded(path, _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE)
-    if len(data) < _HEADER_SIZE + _TAG_SIZE or not data.startswith(_MAGIC):
+    return _decode_archive(
+        _read_bounded(path, _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE),
+        password, allow_v2=False,
+    )
+
+
+def read_portable_archive(path: Path, password: str) -> dict[str, bytes]:
+    """Authenticate either version for direct protected staging, never legacy restore."""
+    return _decode_archive(
+        _read_bounded(path, _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE),
+        password, allow_v2=True,
+    )
+
+
+def decode_portable_archive(data: bytes, password: str) -> dict[str, bytes]:
+    """Authenticate a bounded in-memory version 1 or 2 archive."""
+    return _decode_archive(data, password, allow_v2=True)
+
+
+def _decode_archive(data: bytes, password: str, *, allow_v2: bool) -> dict[str, bytes]:
+    v2 = data.startswith(_MAGIC_V2) and allow_v2
+    if (
+        not _HEADER_SIZE + _TAG_SIZE <= len(data) <=
+            _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE
+        or not (data.startswith(_MAGIC) or v2)
+    ):
         raise DataStoreError("Formato de copia protegida desconocido o incompleto.")
+    safe_name = valid_managed_name if v2 else _safe_name
     header = data[:_HEADER_SIZE]
     salt = header[len(_MAGIC):len(_MAGIC) + _SALT_SIZE]
     nonce = header[-_NONCE_SIZE:]
@@ -127,7 +169,7 @@ def read_archive(path: Path, password: str) -> dict[str, bytes]:
                 name = entry.filename
                 mode = stat.S_IFMT(entry.external_attr >> 16)
                 if (
-                    not _safe_name(name)
+                    not safe_name(name)
                     or entry.orig_filename != name
                     or name.casefold() in seen
                     or entry.is_dir()
@@ -147,6 +189,8 @@ def read_archive(path: Path, password: str) -> dict[str, bytes]:
         raise DataStoreError("La copia protegida contiene datos no válidos.") from exc
     if not _REQUIRED.issubset(result):
         raise DataStoreError("Faltan archivos necesarios del perfil.")
+    if v2:
+        validate_legacy_snapshot(result)
     return result
 
 

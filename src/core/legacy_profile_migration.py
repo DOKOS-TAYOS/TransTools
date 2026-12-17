@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -41,6 +42,19 @@ def _read_file(path: Path, limit: int) -> bytes:
     return data
 
 
+def valid_managed_name(name: str) -> bool:
+    """Strict logical names supported by migration and the new portable format."""
+    if name in _REQUIRED or name == _LEGACY:
+        return True
+    parts = name.split("/")
+    return (
+        len(parts) == 2
+        and parts[0] == "audio"
+        and bool(_SAFE_AUDIO.fullmatch(parts[1]))
+        and parts[1].split(".")[0].upper() not in _RESERVED
+    )
+
+
 def _snapshot(source: Path) -> dict[str, bytes]:
     if source.is_symlink() or source.is_junction() or not source.is_dir():
         raise DataStoreError("Legacy profile directory is not available.")
@@ -52,10 +66,7 @@ def _snapshot(source: Path) -> dict[str, bytes]:
         if audio.is_symlink() or audio.is_junction() or not audio.is_dir():
             raise DataStoreError("Unsafe legacy audio directory.")
         for path in audio.iterdir():
-            if (
-                not _SAFE_AUDIO.fullmatch(path.name)
-                or path.name.split(".")[0].upper() in _RESERVED
-            ):
+            if not valid_managed_name("audio/" + path.name):
                 raise DataStoreError("Unsupported legacy audio filename; preserve the source.")
             items.append("audio/" + path.name)
             if len(items) > _MAX_FILES:
@@ -91,8 +102,17 @@ def _parse_object(text: str) -> dict[str, Any]:
     return value
 
 
-def _validated_documents(snapshot: dict[str, bytes]) -> dict[str, str]:
-    """Preserve exact UTF-8 bytes as text; authenticate every existing tone token."""
+def validate_legacy_snapshot(snapshot: dict[str, bytes]) -> dict[str, str]:
+    """Validate bounded logical names, documents and tone tokens without disk writes."""
+    if (
+        len(snapshot) > _MAX_FILES
+        or not set(_REQUIRED).issubset(snapshot)
+        or any(not isinstance(name, str) or not valid_managed_name(name)
+               or not isinstance(data, bytes) for name, data in snapshot.items())
+        or len({name.casefold() for name in snapshot}) != len(snapshot)
+        or sum(len(data) for data in snapshot.values()) > MAX_PLAINTEXT_BYTES
+    ):
+        raise DataStoreError("Invalid or oversized legacy snapshot.")
     try:
         docs = {name: data.decode("utf-8") for name, data in snapshot.items()
                 if not name.startswith("audio/")}
@@ -123,6 +143,63 @@ def _validated_documents(snapshot: dict[str, bytes]) -> dict[str, str]:
         ) from exc
 
 
+def _stage_snapshot(
+    snapshot: dict[str, bytes],
+    destination: Path,
+    protector: ProfileKeyProtector,
+    verify_source: Callable[[], None] | None = None,
+) -> ProtectedSnapshot:
+    """Encrypt a validated logical snapshot at an absent path, never replace."""
+    documents = validate_legacy_snapshot(snapshot)
+    try:
+        destination = destination.expanduser().absolute()
+        if _exists(destination):
+            raise DataStoreError("Staging destination already exists.")
+        destination = destination.parent.resolve(strict=True) / destination.name
+        destination.mkdir(mode=0o700, exist_ok=False)
+        store = ProtectedStateStore(destination / "profile.ttstate", protector)
+        catalog: dict[str, dict[str, Any]] = {}
+        state: dict[str, Any] = {
+            "format": "legacy-snapshot-v1",
+            "migration_complete": False,
+            "documents": documents,
+            "audio": catalog,
+        }
+        staged = store.create(state)
+        for name, data in snapshot.items():
+            if not name.startswith("audio/"):
+                continue
+            identity = uuid4()
+            store.write_audio(identity, data, expected_revision=staged.revision)
+            if store.read_audio(identity) != data:
+                raise DataStoreError("Protected audio roundtrip was not lossless.")
+            catalog[name] = {
+                "id": identity.hex, "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        if verify_source is not None:
+            verify_source()
+        state["migration_complete"] = True
+        completed = store.save(state, expected_revision=staged.revision)
+        if store.load() != completed:
+            raise DataStoreError("Protected migration verification failed.")
+        return completed
+    except OSError as exc:
+        raise DataStoreError(
+            "Legacy migration could not be completed; preserve the source."
+        ) from exc
+
+
+def stage_authenticated_snapshot(
+    snapshot: dict[str, bytes], destination: Path, protector: ProfileKeyProtector
+) -> ProtectedSnapshot:
+    """Stage an in-memory archive after its caller authenticates the envelope.
+
+    Input is revalidated. No active-profile replacement or plaintext staging.
+    """
+    return _stage_snapshot(snapshot, destination, protector)
+
+
 def stage_closed_legacy_profile(
     source: Path, destination: Path, protector: ProfileKeyProtector
 ) -> ProtectedSnapshot:
@@ -148,35 +225,12 @@ def stage_closed_legacy_profile(
         ):
             raise DataStoreError("Staging destination must be separate and absent.")
         snapshot = _snapshot(source)
-        documents = _validated_documents(snapshot)
-        destination.mkdir(mode=0o700, exist_ok=False)
-        store = ProtectedStateStore(destination / "profile.ttstate", protector)
-        catalog: dict[str, dict[str, Any]] = {}
-        state: dict[str, Any] = {
-            "format": "legacy-snapshot-v1",
-            "migration_complete": False,
-            "documents": documents,
-            "audio": catalog,
-        }
-        staged = store.create(state)
-        for name, data in snapshot.items():
-            if not name.startswith("audio/"):
-                continue
-            identity = uuid4()
-            store.write_audio(identity, data, expected_revision=staged.revision)
-            if store.read_audio(identity) != data:
-                raise DataStoreError("Protected audio roundtrip was not lossless.")
-            catalog[name] = {
-                "id": identity.hex, "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
-        if _snapshot(source) != snapshot:
-            raise DataStoreError("Legacy profile changed during migration; preserve the source.")
-        state["migration_complete"] = True
-        completed = store.save(state, expected_revision=staged.revision)
-        if store.load() != completed:
-            raise DataStoreError("Protected migration verification failed.")
-        return completed
+
+        def verify_source() -> None:
+            if _snapshot(source) != snapshot:
+                raise DataStoreError("Legacy profile changed during migration; preserve source.")
+
+        return _stage_snapshot(snapshot, destination, protector, verify_source)
     except OSError as exc:
         raise DataStoreError(
             "Legacy migration could not be completed; preserve the source."
