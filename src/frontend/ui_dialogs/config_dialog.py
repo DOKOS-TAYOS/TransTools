@@ -20,6 +20,7 @@ from typing import Any, cast
 
 from config import UI_STYLE, get_current_env_values, write_env_file
 from config.env import get_env_from_schema
+from config.runtime_preferences import require_legacy_configuration
 from config.theme import prepare_ttk_window
 from core.profile_transfer import (
     delete_user_profile,
@@ -127,6 +128,7 @@ def _ask_backup_password(parent: Tk | Toplevel | None, key: str) -> str | None:
 
 def run_profile_export_flow(parent: Tk | Toplevel | None) -> None:
     """Export a password-protected full-profile backup."""
+    require_legacy_configuration()
     selected = filedialog.askdirectory(
         parent=parent,
         title=t("config.profile_transfer.export_choose_dir"),
@@ -161,6 +163,7 @@ def run_profile_export_flow(parent: Tk | Toplevel | None) -> None:
 
 def run_profile_import_flow(parent: Tk | Toplevel | None) -> bool:
     """Restore a protected backup or explicitly selected legacy folder."""
+    require_legacy_configuration()
     title = t("menu.config")
     message = t("config.profile_transfer.import_format")
     protected = (
@@ -215,6 +218,7 @@ def run_profile_import_flow(parent: Tk | Toplevel | None) -> bool:
 
 def run_profile_delete_flow(parent: Tk | Toplevel | None) -> bool:
     """Delete the full local profile and report whether the app should restart."""
+    require_legacy_configuration()
     confirmed = _ask_yes_no(
         t("menu.config"),
         t("config.profile_transfer.delete_confirm"),
@@ -288,6 +292,7 @@ def show_config_dialog(parent: Tk | Toplevel) -> bool:
     Returns:
         True if user saved and app should restart, False otherwise.
     """
+    require_legacy_configuration()
     dlg = Toplevel(parent)
     prepare_ttk_window(dlg)
     dlg.title(t("menu.config"))

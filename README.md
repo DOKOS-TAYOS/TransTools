@@ -220,20 +220,20 @@ Usa un clon nuevo sin una carpeta `output` heredada. Antes de abrir la app, elig
 Comprueba la ruta efectiva desde la raiz del proyecto con el entorno instalado.
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'src'); from config.paths import get_output_dir; print(get_output_dir())"
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'src'); from config.env import load_legacy_environment; from config.paths import get_output_dir; load_legacy_environment(); print(get_output_dir())"
 .\bin\run.bat --check
 .\bin\run.bat
 ```
 
 ```bash
-.venv/bin/python -c "import sys; sys.path.insert(0, 'src'); from config.paths import get_output_dir; print(get_output_dir())"
+.venv/bin/python -c "import sys; sys.path.insert(0, 'src'); from config.env import load_legacy_environment; from config.paths import get_output_dir; load_legacy_environment(); print(get_output_dir())"
 bash bin/run.sh --check
 bash bin/run.sh
 ```
 
 La ruta impresa debe ser la carpeta de prueba elegida. Tras guardar un registro ficticio, comprueba que los archivos se crean alli. La app puede copiar archivos antiguos desde `output` del proyecto al inicializar el repositorio de datos, sin reemplazar destinos existentes. Si hay archivos heredados, detente y usa un clon limpio. Los registros de migracion indican origen, destino y cantidades copiadas u omitidas.
 
-El cargador de `.env` usa prioridad sobre las variables del proceso. Por eso se configura la ruta en el archivo antes de arrancar. No abras perfiles ni claves reales para esta prueba.
+El arranque habitual (legacy) carga explícitamente `.env` con prioridad sobre las variables del proceso. Importar módulos no carga el archivo; los comandos de diagnóstico anteriores lo hacen explícitamente. Por eso se configura la ruta en el archivo antes de arrancar. No abras perfiles ni claves reales para esta prueba.
 
 ### Comprobaciones de desarrollo
 Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`.

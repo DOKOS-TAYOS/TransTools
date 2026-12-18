@@ -18,6 +18,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from config.env import load_legacy_environment  # noqa: E402
 from config.paths import get_output_dir, get_patient_history_path  # noqa: E402
 from core.privacy import VoicePrivacyService  # noqa: E402
 from core.repository import StateRepository, default_history_state  # noqa: E402
@@ -547,6 +548,7 @@ def save_generated_history(
 
 
 def main() -> None:
+    load_legacy_environment()
     today = date.today()
     start = date(today.year, 1, 1)
 

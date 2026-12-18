@@ -4,6 +4,10 @@ import json
 from pathlib import Path
 
 from config.env import get_env_from_schema
+from config.runtime_preferences import (
+    get_active_protected_preferences,
+    require_legacy_configuration,
+)
 from utils.text_normalization import normalize_habit_id, repair_mojibake_text
 
 _LOCALES_DIR = Path(__file__).resolve().parent / "locales"
@@ -56,6 +60,7 @@ def initialize_i18n() -> None:
 
     Reads LANGUAGE from environment schema and sets the active locale.
     """
+    require_legacy_configuration()
     global _current_lang
     _current_lang = get_env_from_schema("LANGUAGE")
 
@@ -70,6 +75,8 @@ def t(key: str, **kwargs: str) -> str:
     Returns:
         Translated string, or key if translation not found.
     """
-    translations = _load_locale(_current_lang)
+    preferences = get_active_protected_preferences()
+    language = preferences.language if preferences is not None else _current_lang
+    translations = _load_locale(language)
     text = translations.get(key, key)
     return text.format(**kwargs) if kwargs else text
