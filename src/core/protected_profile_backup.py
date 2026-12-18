@@ -108,7 +108,9 @@ def validated_stage_catalog(
         raise DataStoreError("Protected stage catalog could not be verified.") from exc
 
 
-def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
+def snapshot_completed_stage(
+    store: ProtectedStateStore, *, expected_revision: str | None = None,
+) -> dict[str, bytes]:
     """Collect and verify the logical contents of an inactive completed stage.
 
     Close all writers first. Detect ordinary concurrent state/catalog changes.
@@ -116,6 +118,8 @@ def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
     """
     try:
         initial = store.load()
+        if expected_revision is not None and initial.revision != expected_revision:
+            raise DataStoreError("Protected stage changed; inspect it again.")
         contents, identities = validated_stage_catalog(initial)
         audio = initial.state["audio"]
         expected = {identity.hex + ".ttaudio" for identity in identities.values()}
@@ -137,6 +141,26 @@ def snapshot_completed_stage(store: ProtectedStateStore) -> dict[str, bytes]:
         raise DataStoreError("Protected stage could not be verified.") from exc
 
 
+def _prepare_backup_envelope(
+    store: ProtectedStateStore, password: str, *, expected_revision: str | None = None,
+) -> bytes:
+    """Prepare a verified encrypted archive for an exact logical snapshot."""
+    contents = snapshot_completed_stage(store, expected_revision=expected_revision)
+    envelope = make_portable_archive(contents, password)
+    if decode_portable_archive(envelope, password) != contents:
+        raise DataStoreError("Portable backup verification failed.")
+    return envelope
+
+
+def _publish_backup_envelope(destination: Path, envelope: bytes) -> Path:
+    """Publish prepared ciphertext without replacing an existing destination."""
+    publish_new_ciphertext(destination, envelope)
+    with destination.open("rb") as stream:
+        if stream.read(len(envelope) + 1) != envelope:
+            raise DataStoreError("Published backup differs; preserve the stage and backup.")
+    return destination
+
+
 def export_completed_stage(
     store: ProtectedStateStore, destination: Path, password: str
 ) -> Path:
@@ -148,15 +172,8 @@ def export_completed_stage(
         destination = destination.parent.resolve(strict=True) / destination.name
         if destination.is_relative_to(store.path.parent.resolve(strict=True)):
             raise DataStoreError("Backup destination must be outside the protected stage.")
-        contents = snapshot_completed_stage(store)
-        envelope = make_portable_archive(contents, password)
-        if decode_portable_archive(envelope, password) != contents:
-            raise DataStoreError("Portable backup verification failed.")
-        publish_new_ciphertext(destination, envelope)
-        with destination.open("rb") as stream:
-            if stream.read(len(envelope) + 1) != envelope:
-                raise DataStoreError("Published backup differs; preserve the stage and backup.")
-        return destination
+        envelope = _prepare_backup_envelope(store, password)
+        return _publish_backup_envelope(destination, envelope)
     except OSError as exc:
         raise DataStoreError("Portable backup could not be published.") from exc
 
