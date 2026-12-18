@@ -11,6 +11,7 @@ from config import UI_STYLE
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from frontend.date_widgets import create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_combobox, create_entry, create_spinbox
 from frontend.text_widgets import configure_notes_widget
 from frontend.window_utils import expand_window_size_to_requested_layout, place_window_centered
@@ -202,10 +203,10 @@ def _build_visit_tab(frame: ttk.Frame, app_service: AppService) -> Callable[[], 
         except ValueError:
             messagebox.showerror(t("error.generic"), t("other.invalid_date"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
         except Exception as exc:
             logger.exception("Visit save failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     return _save_visit
 
@@ -263,9 +264,9 @@ def _build_event_tab(frame: ttk.Frame, app_service: AppService) -> Callable[[], 
         except ValueError:
             messagebox.showerror(t("error.generic"), t("other.invalid_date"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
         except Exception as exc:
             logger.exception("Event save failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     return _save_event

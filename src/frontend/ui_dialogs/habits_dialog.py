@@ -9,6 +9,7 @@ from config import UI_STYLE
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from frontend.date_widgets import create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.window_utils import place_window_centered
 from i18n import t
 from utils import DataStoreError, get_logger
@@ -103,10 +104,10 @@ def show_habits_dialog(parent, app_service=None) -> None:
         except ValueError:
             messagebox.showerror(t("error.generic"), t("habits.invalid_date"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
         except Exception as exc:
             logger.exception("Habit save failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     date_widget = getattr(date_entry, "widget", None)
     if date_widget is not None:

@@ -21,6 +21,7 @@ from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from core.exporters import export_to_csv, export_to_excel, export_to_pdf, export_to_png
 from frontend.date_widgets import CalendarView, DateEntryAdapter, create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_combobox
 from frontend.window_utils import (
     TreeColumnSpec,
@@ -298,10 +299,10 @@ def _build_user_tab(parent, app_service) -> None:
             )
             status_var.set(t("data.user_info_saved"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
         except Exception as exc:
             logger.exception("User info save failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     btn_frame = ttk.Frame(content)
     btn_frame.grid(column=0, row=row, columnspan=2, pady=pad)
@@ -566,10 +567,10 @@ def _build_export_controls(parent, app_service) -> None:
                 export_to_png(frames, dest)
             status.configure(text=t("data.export_ok"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "export"))
         except Exception as exc:
             logger.exception("Export failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "export"))
 
     ttk.Button(controls_row, text=t("data.export_button"), command=_run_export).pack(
         side="left",

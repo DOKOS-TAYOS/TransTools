@@ -12,6 +12,7 @@ from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from core.types import AppointmentPrepRecord, DashboardSnapshot, RoadmapItem, WellbeingLog
 from frontend.date_widgets import DateEntryAdapter, create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_combobox, create_entry, create_spinbox
 from frontend.text_widgets import configure_notes_widget
 from frontend.ui_dialogs.section_widgets import create_scrollable_content
@@ -456,7 +457,7 @@ def _build_roadmap_tab(
             _refresh()
             refresh_dashboard()
         except (DataStoreError, ValueError) as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     def _toggle_completed() -> None:
         selected = tree.focus()
@@ -663,7 +664,7 @@ def _build_appointments_tab(
             _refresh()
             refresh_dashboard()
         except (DataStoreError, ValueError) as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     def _complete() -> None:
         selected = tree.focus()
@@ -681,7 +682,7 @@ def _build_appointments_tab(
             _refresh()
             refresh_dashboard()
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     action_frame = ttk.Frame(form)
     action_frame.grid(column=0, row=15, sticky="ew", pady=(pad, 0))
@@ -866,7 +867,7 @@ def _build_wellbeing_tab(
             _refresh()
             refresh_dashboard()
         except (DataStoreError, ValueError) as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     def _on_select(_event=None) -> None:
         selected = tree.focus()
