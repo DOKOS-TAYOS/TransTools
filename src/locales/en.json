@@ -142,6 +142,7 @@
     "recording.saving":  "Saving audio...",
     "recording.audio_writer_unavailable":  "Audio could not be saved because the audio writer is unavailable.",
     "recording.ready":  "Choose what, if anything, to save before recording.",
+    "recording.activity_busy":  "Wait for recording or processing to finish before exiting, changing settings, or recording again.",
     "recording.for_today":  "If you save metrics, they will be added to today's history: {date}.",
     "recording.for_date":  "Register for date",
     "recording.save_audio_now":  "Keep the WAV for this recording",

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from datetime import date, datetime
 from io import BytesIO
-from threading import Thread
 from tkinter import BooleanVar, StringVar, Toplevel, messagebox, ttk
-from typing import Any
 
 from audio import analyze_audio, record_audio
 from config import UI_STYLE, get_audio_dir
@@ -17,13 +16,16 @@ from core.context import get_app_service
 from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX
 from core.service import AppService
 from core.types import VoiceAnalysisResult
+from frontend.recording_activity import (
+    RecordingJob,
+    RecordingOutcome,
+    recording_activity_for,
+)
 from frontend.window_utils import expand_window_size_to_requested_layout, place_window_centered
 from i18n import t
-from utils import AnalysisError, DataStoreError, RecordingError, get_logger
+from utils import DataStoreError
 
 RECORDING_SYMBOL = "\u25cf"  # ● (black circle, typical recording indicator)
-
-logger = get_logger(__name__)
 
 
 def _save_audio(audio_data, sample_rate: int, enabled: bool) -> str:
@@ -129,6 +131,7 @@ def show_recording_dialog(parent, app_service=None) -> None:
     dlg.configure(background=UI_STYLE["bg"])
 
     app_service = app_service or get_app_service()
+    activity = recording_activity_for(parent)
     save_audio_default = bool(get_env_from_schema("SAVE_AUDIO"))
     save_audio_var = BooleanVar(value=save_audio_default)
     save_history_var = BooleanVar(value=False)
@@ -193,8 +196,6 @@ def show_recording_dialog(parent, app_service=None) -> None:
     )
     recording_label.pack(pady=16, padx=16)
 
-    recording_timer_active: dict[str, bool] = {"value": False}
-
     # --- Completed view: message + path (if saved) + exit button ---
     completed_frame = ttk.Frame(main_frame)
     completed_label = ttk.Label(
@@ -238,16 +239,6 @@ def show_recording_dialog(parent, app_service=None) -> None:
         recording_frame.pack(fill="both")
         _resize_to_frame(recording_frame)
 
-    def _update_recording_timer(start_time: float, total_sec: int) -> None:
-        if not recording_timer_active["value"] or not dlg.winfo_exists():
-            return
-        elapsed = int(time.time() - start_time)
-        elapsed = min(elapsed, total_sec)
-        txt = t("recording.progress", current=str(elapsed), total=str(total_sec))
-        recording_label.configure(text=f"{RECORDING_SYMBOL}  {t('recording.recording')}  {txt}")
-        if elapsed < total_sec and recording_timer_active["value"]:
-            dlg.after(1000, _update_recording_timer, start_time, total_sec)
-
     def _show_completed(audio_path: str | None = None, *, history_saved: bool) -> None:
         completed_label.configure(
             text=t("recording.history_saved" if history_saved else "recording.history_not_saved")
@@ -274,75 +265,51 @@ def show_recording_dialog(parent, app_service=None) -> None:
         record_btn.configure(state=btn_state)
         close_btn.configure(state=btn_state)
 
-    def _finish_record(kind: str, payload: Any, audio_path: str | None = None) -> None:
+    def _finish_record(outcome: RecordingOutcome, *, history_saved: bool) -> None:
+        _set_busy(False)
+        if outcome.kind == "ok":
+            _show_completed(audio_path=outcome.audio_path, history_saved=history_saved)
+            return
+        _show_ready()
+        errors = {
+            "recording": ("recording.error_recording", "recording.error_recording_msg"),
+            "analysis": ("recording.error_analysis", "recording.error_analysis_msg"),
+            "save": ("recording.error_save", "recording.error_save_msg"),
+            "unexpected": ("error.generic", "recording.error_unexpected"),
+        }
+        title, message = errors[outcome.kind]
+        status_var.set(t(message))
+        messagebox.showerror(t(title), t(message), parent=dlg)
+
+    def _poll_job(
+        job: RecordingJob, start_time: float, total_sec: int,
+        history_saved: bool, processing_shown: bool = False,
+    ) -> None:
         if not dlg.winfo_exists():
             return
-        _set_busy(False)
-
-        if kind == "ok":
-            _show_completed(audio_path=audio_path, history_saved=bool(payload))
+        outcome = job.result_if_finished()
+        if outcome is not None:
+            activity.release(job)
+            _finish_record(outcome, history_saved=history_saved)
             return
 
-        recording_timer_active["value"] = False
-        _show_ready()
-        if kind == "recording":
-            messagebox.showerror(t("recording.error_recording"), str(payload))
-            status_var.set(t("recording.error_recording_msg"))
-            return
-        if kind == "analysis":
-            messagebox.showerror(t("recording.error_analysis"), str(payload))
-            status_var.set(t("recording.error_analysis_msg"))
-            return
-        if kind == "save":
-            messagebox.showerror(t("recording.error_save"), str(payload))
-            status_var.set(t("recording.error_save_msg"))
-            return
-
-        logger.exception("Unexpected error in record worker: %s", payload)
-        messagebox.showerror(t("error.generic"), str(payload))
-        status_var.set(t("recording.error_unexpected"))
-
-    def _run_record_worker(
-        target_date: date,
-        should_save_audio: bool,
-        should_save_history: bool,
-    ) -> None:
-        try:
-            audio, sr = record_audio()
-            if dlg.winfo_exists():
-
-                def _to_analyzing() -> None:
-                    recording_timer_active["value"] = False
-                    _show_recording(
-                        t("recording.analyzing" if should_save_history else "recording.saving")
-                    )
-
-                dlg.after(0, _to_analyzing)
-            audio_path = _process_recorded_audio(
-                app_service,
-                audio,
-                sr,
-                target_date,
-                save_history=should_save_history,
-                save_audio=should_save_audio,
+        if job.analyzing:
+            if not processing_shown:
+                _show_recording(t("recording.analyzing" if history_saved else "recording.saving"))
+                processing_shown = True
+        else:
+            elapsed = min(int(time.monotonic() - start_time), total_sec)
+            progress = t("recording.progress", current=str(elapsed), total=str(total_sec))
+            recording_label.configure(
+                text=f"{RECORDING_SYMBOL}  {t('recording.recording')}  {progress}"
             )
-            if dlg.winfo_exists():
-                dlg.after(0, lambda p=audio_path: _finish_record("ok", should_save_history, p))
-        except RecordingError as exc:
-            if dlg.winfo_exists():
-                dlg.after(0, lambda err=exc: _finish_record("recording", err))
-        except AnalysisError as exc:
-            if dlg.winfo_exists():
-                dlg.after(0, lambda err=exc: _finish_record("analysis", err))
-        except DataStoreError as exc:
-            if dlg.winfo_exists():
-                dlg.after(0, lambda err=exc: _finish_record("save", err))
-        except Exception as exc:
-            if dlg.winfo_exists():
-                dlg.after(0, lambda err=exc: _finish_record("unexpected", err))
+        dlg.after(100, _poll_job, job, start_time, total_sec, history_saved, processing_shown)
 
     def do_record() -> None:
         if is_busy["value"]:
+            return
+        if not activity.idle:
+            status_var.set(t("recording.activity_busy"))
             return
         target_date, should_save_audio = _collect_record_form_state(
             should_save_audio=bool(save_audio_var.get())
@@ -355,22 +322,35 @@ def show_recording_dialog(parent, app_service=None) -> None:
             dlg, save_history=should_save_history, save_audio=should_save_audio
         ):
             return
-        recording_timer_active["value"] = True
         total_sec = int(get_env_from_schema("RECORD_DURATION_SEC"))
-        start_time = time.time()
 
+        def work(mark_analyzing: Callable[[], None]) -> str:
+            # No Tk widget, variable, timer or callback access on this thread.
+            audio, sr = record_audio(duration_sec=float(total_sec))
+            mark_analyzing()
+            return _process_recorded_audio(
+                app_service,
+                audio,
+                sr,
+                target_date,
+                save_history=should_save_history,
+                save_audio=should_save_audio,
+            )
+
+        try:
+            job = activity.start(work)
+        except RuntimeError:
+            _finish_record(RecordingOutcome("unexpected"), history_saved=False)
+            return
+        if job is None:
+            status_var.set(t("recording.activity_busy"))
+            return
+
+        start_time = time.monotonic()
         _show_recording(t("recording.recording"))
         status_var.set(t("recording.ready"))
         _set_busy(True)
-
-        dlg.after(0, _update_recording_timer, start_time, total_sec)
-
-        worker = Thread(
-            target=_run_record_worker,
-            args=(target_date, should_save_audio, should_save_history),
-            daemon=True,
-        )
-        worker.start()
+        dlg.after(0, _poll_job, job, start_time, total_sec, should_save_history)
 
     record_btn.configure(command=do_record)
 
@@ -382,6 +362,8 @@ def show_recording_dialog(parent, app_service=None) -> None:
             return
         dlg.destroy()
 
+    close_btn.configure(command=_on_close)
+    exit_btn.configure(command=_on_close)
     dlg.protocol("WM_DELETE_WINDOW", _on_close)
     dlg.transient(parent)
     dlg.update_idletasks()
