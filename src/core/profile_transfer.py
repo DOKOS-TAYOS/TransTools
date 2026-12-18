@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeAlias
 from uuid import uuid4
 
 from config.paths import get_legacy_output_dir, get_output_dir
+from config.runtime_preferences import require_legacy_configuration
 from core.privacy import VoicePrivacyService
 from core.protected_backup import make_archive, read_archive, stage_archive
 from utils import DataStoreError, get_logger
@@ -47,6 +48,7 @@ def export_user_profile(
     Raises:
         DataStoreError: If required profile files are missing or copying fails.
     """
+    require_legacy_configuration()
     source = (source_dir or get_output_dir()).expanduser().resolve()
     missing = _missing_required_files(source)
     if missing:
@@ -85,6 +87,7 @@ def import_user_profile(import_dir: Path, target_dir: Path | None = None) -> Non
     Raises:
         DataStoreError: If the import folder is incomplete or copying fails.
     """
+    require_legacy_configuration()
     source = import_dir.expanduser().resolve()
     if not source.exists() or not source.is_dir():
         raise DataStoreError("La carpeta seleccionada no existe o no es válida.")
@@ -113,6 +116,7 @@ def export_protected_profile(
     now: datetime | None = None,
 ) -> Path:
     """Create a password-protected backup without writing a clear export."""
+    require_legacy_configuration()
     source = (source_dir or get_output_dir()).expanduser().resolve()
     missing = _missing_required_files(source)
     if missing:
@@ -151,6 +155,7 @@ def import_protected_profile(
     target_dir: Path | None = None,
 ) -> None:
     """Authenticate a portable backup, then restore through the existing rollback."""
+    require_legacy_configuration()
     destination = (target_dir or get_output_dir()).expanduser().resolve()
     try:
         contents = read_archive(backup_path.expanduser(), password)
@@ -180,6 +185,7 @@ def delete_user_profile(
     Raises:
         DataStoreError: If any managed path cannot be removed.
     """
+    require_legacy_configuration()
     destination = (target_dir or get_output_dir()).expanduser().resolve()
     legacy_destination = (legacy_dir or get_legacy_output_dir()).expanduser().resolve()
     # Delete the legacy source first so it cannot repopulate the current profile.

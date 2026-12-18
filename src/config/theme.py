@@ -331,10 +331,8 @@ def build_theme_sizing(font_size: int) -> ThemeSizing:
     )
 
 
-def _build_ui_style() -> dict[str, Any]:
-    """Build UI style dict from env."""
-    theme_mode = str(get_env_from_schema("UI_THEME_MODE"))
-    font_size = int(get_env_from_schema("UI_FONT_SIZE"))
+def _build_ui_style(theme_mode: str, font_size: int, font_family: str) -> dict[str, Any]:
+    """Build UI style from supplied settings without reading configuration."""
     preset = get_theme_preset(theme_mode)
     padding = _derive_layout_padding(font_size)
     button_width = max(12, round(font_size * 0.75))
@@ -345,7 +343,7 @@ def _build_ui_style() -> dict[str, Any]:
         "padding": padding,
         "button_width": button_width,
         "button_bg": preset.button_bg,
-        "font_family": resolve_system_font_family(),
+        "font_family": font_family,
         "font_size": font_size,
         "chart_line": preset.chart_line,
         "calendar_activity_bg": preset.calendar_activity_bg,
@@ -355,8 +353,11 @@ def _build_ui_style() -> dict[str, Any]:
 
 def refresh_theme(root: Misc | None = None) -> None:
     """Refresh UI_STYLE from config."""
-    updated_style = _build_ui_style()
-    updated_style["font_family"] = resolve_system_font_family(root)
+    updated_style = _build_ui_style(
+        str(get_env_from_schema("UI_THEME_MODE")),
+        int(get_env_from_schema("UI_FONT_SIZE")),
+        resolve_system_font_family(root),
+    )
     UI_STYLE.clear()
     UI_STYLE.update(updated_style)
 
@@ -756,4 +757,6 @@ def prepare_ttk_window(root: Misc) -> None:
     configure_ttk_styles(root)
 
 
-refresh_theme()
+# Importing config must not read legacy environment values or create a Tk root.
+# Explicit legacy initialization or the protected runtime scope refreshes this.
+UI_STYLE.update(_build_ui_style("dark", 16, _fallback_font_family()))

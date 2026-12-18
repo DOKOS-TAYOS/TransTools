@@ -11,16 +11,24 @@ from config.constants import (
     SUPPORTED_LANGUAGE_CODES,
     VALID_LANGUAGE_INPUTS,
 )
+from config.runtime_preferences import (
+    get_active_protected_preferences,
+    require_legacy_configuration,
+)
+from utils import ConfigError
 
 _EnvCastType = Type[Union[str, int, float, bool]]
 
-try:
-    from dotenv import load_dotenv
 
-    _env_path = Path(__file__).resolve().parent.parent.parent / ".env"
-    load_dotenv(dotenv_path=_env_path, override=True)
-except ImportError:
-    pass
+def load_legacy_environment(env_path: Path | None = None) -> None:
+    """Explicitly load legacy .env settings, preserving file-over-env priority."""
+    require_legacy_configuration()
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    path = env_path if env_path is not None else Path(__file__).resolve().parents[2] / ".env"
+    load_dotenv(dotenv_path=path, override=True)
 
 
 def _validate_env_value(
@@ -129,7 +137,7 @@ def get_env(
     default: Any,
     cast_type: _EnvCastType = str,
 ) -> Union[str, int, float, bool]:
-    """Get env var with casting and validation.
+    """Get a validated legacy env variable or an exact protected preference.
 
     Args:
         key: Environment variable name.
@@ -137,8 +145,23 @@ def get_env(
         cast_type: Type to cast value to (str, int, float, bool).
 
     Returns:
-        Cast and validated value.
+        Cast and validated value. Protected mode refuses unknown/non-preference
+        keys and incompatible requested types rather than falling back.
     """
+    preferences = get_active_protected_preferences()
+    if preferences is not None:
+        values: dict[str, str | int | bool] = {
+            "LANGUAGE": preferences.language,
+            "UI_THEME_MODE": preferences.theme_mode,
+            "UI_FONT_SIZE": preferences.font_size,
+            "SAVE_AUDIO": preferences.save_audio,
+            "RECORD_DURATION_SEC": preferences.record_duration_sec,
+        }
+        selected = values.get(key)
+        if selected is None or type(selected) is not cast_type:
+            raise ConfigError("Configuration key is unavailable in protected mode.")
+        return selected
+
     value = os.getenv(key)
     if value is None:
         return default
@@ -165,7 +188,7 @@ def get_env(
 
 
 def get_env_from_schema(key: str) -> Any:
-    """Get env var using schema defaults.
+    """Get a legacy schema value or the matching protected runtime preference.
 
     Args:
         key: Environment variable name (must exist in ENV_SCHEMA).
@@ -175,6 +198,7 @@ def get_env_from_schema(key: str) -> Any:
 
     Raises:
         KeyError: If key is not in ENV_SCHEMA.
+        ConfigError: If the key is not allowed in protected mode.
     """
     item = _ENV_SCHEMA_BY_KEY.get(key)
     if item is None:
@@ -188,6 +212,7 @@ def get_current_env_values() -> dict[str, str]:
     Returns:
         Dictionary of key -> string value for all schema keys.
     """
+    require_legacy_configuration()
     result: dict[str, str] = {}
     for item in ENV_SCHEMA:
         key, default, cast_type = item["key"], item["default"], item["cast_type"]
@@ -206,6 +231,7 @@ def write_env_file(env_path: Path, values: dict[str, str]) -> None:
         env_path: Path to .env file.
         values: Dictionary of key -> value strings.
     """
+    require_legacy_configuration()
     lines = [
         "# TransTools Configuration",
         "# Edit this file or use the configuration dialog.",
@@ -222,8 +248,12 @@ def write_env_file(env_path: Path, values: dict[str, str]) -> None:
 def initialize_and_validate_config() -> None:
     """Validate config at startup.
 
-    Loads and validates all schema keys. Invalid values fall back to defaults.
+    Explicitly loads legacy .env then validates all schema keys. Invalid
+    values fall back to defaults. Refresh the theme after loading the file.
     """
+    load_legacy_environment()
+    from config.theme import refresh_theme
+
     try:
         from utils import get_logger
 
@@ -234,5 +264,6 @@ def initialize_and_validate_config() -> None:
     for item in ENV_SCHEMA:
         get_env(item["key"], item["default"], item["cast_type"])
 
+    refresh_theme()
     if logger:
         logger.debug("Configuration validated")

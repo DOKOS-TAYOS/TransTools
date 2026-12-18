@@ -21,6 +21,11 @@ def setup_logging(
         log_file: Path to log file. If None, file logging is disabled.
         log_console: If True, also log to stderr.
     """
+    # This is the legacy configuration entry. A future protected launcher
+    # requires a separate reviewed logging policy, not inherited handlers.
+    from config.runtime_preferences import require_legacy_configuration
+
+    require_legacy_configuration()
     global _logger
     level = getattr(logging, log_level.upper(), logging.INFO)
     handlers: list[logging.Handler] = []

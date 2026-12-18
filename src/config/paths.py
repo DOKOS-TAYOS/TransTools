@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from config.env import get_env_from_schema
+from config.runtime_preferences import require_legacy_configuration
 from utils import get_logger
 
 logger = get_logger(__name__)
@@ -42,6 +43,7 @@ def _get_platform_default_output_dir() -> Path:
 
 def get_legacy_output_dir() -> Path:
     """Return the historical project-local output directory."""
+    require_legacy_configuration()
     return (_get_project_root() / _LEGACY_DEFAULT_OUTPUT_DIR).resolve()
 
 
@@ -55,6 +57,7 @@ def migrate_legacy_output_dir(legacy_dir: Path, target_dir: Path) -> list[Path]:
     Returns:
         List of migrated target file paths.
     """
+    require_legacy_configuration()
     try:
         if legacy_dir.resolve() == target_dir.resolve():
             return []
