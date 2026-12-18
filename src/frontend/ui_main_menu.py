@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 from config import UI_STYLE, __version__
 from config.theme import get_surface_palette, prepare_ttk_window
 from frontend.error_reporting import install_protected_callback_handler
-from frontend.recording_activity import recording_activity_for
+from frontend.recording_activity import RecordingActivity, recording_activity_for
 from frontend.ui_dialogs.section_widgets import create_scrollable_content
 from frontend.window_utils import place_window_centered
 from i18n import t
@@ -174,7 +174,21 @@ def _create_section_card(
     return card
 
 
-def create_main_menu(
+class _MenuRoot(Tk):
+    """Owner of one root; only a successfully completed destroy is idempotent."""
+
+    def __init__(self) -> None:
+        self._closed = False
+        super().__init__()
+
+    def destroy(self) -> None:
+        if not self._closed:
+            super().destroy()
+            self._closed = True
+
+
+def _populate_main_menu(
+    menu: Tk,
     voice_study_callback: Callable[[Tk], None],
     medication_callback: Callable[[Tk], None],
     other_records_callback: Callable[[Tk], None],
@@ -186,10 +200,8 @@ def create_main_menu(
     config_callback: Callable[[Tk], None],
     dashboard_summary_provider: Callable[[], str] | None,
     exit_callback: Callable[[], None],
-) -> Tk:
-    """Create and display the main menu window."""
-    menu = Tk()
-    install_protected_callback_handler(menu)
+) -> None:
+    """Populate an already owned root, without taking ownership."""
     prepare_ttk_window(menu)
     palette = get_surface_palette()
 
@@ -348,7 +360,6 @@ def create_main_menu(
     ttk.Frame(main_frame, style="App.TFrame", height=6).grid(column=0, row=4, columnspan=2)
     menu.minsize(900, 660)
     place_window_centered(menu, width=980, height=820)
-    return menu
 
 
 def _warn_recording_busy(menu: Tk) -> None:
@@ -426,30 +437,37 @@ def start_main_menu(
     startup_callback: Callable[[Tk], None] | None = None,
 ) -> None:
     """Create and run the main menu."""
-    menu = create_main_menu(
-        voice_study_callback=voice_study_callback,
-        medication_callback=medication_callback,
-        other_records_callback=other_records_callback,
-        habits_callback=habits_callback,
-        companion_callback=companion_callback,
-        contacts_callback=contacts_callback,
-        app_info_callback=app_info_callback,
-        view_data_callback=view_data_callback,
-        config_callback=config_callback,
-        dashboard_summary_provider=dashboard_summary_provider,
-        exit_callback=lambda: show_exit_confirmation(menu),
-    )
-    activity = recording_activity_for(menu)
+    # Own the root immediately after the constructor returns; population,
+    # reporter installation and startup callbacks can all fail.
+    menu = _MenuRoot()
+    activity: RecordingActivity | None = None
     try:
+        activity = recording_activity_for(menu)
+        report_failed = install_protected_callback_handler(menu)
+        _populate_main_menu(
+            menu,
+            voice_study_callback=voice_study_callback,
+            medication_callback=medication_callback,
+            other_records_callback=other_records_callback,
+            habits_callback=habits_callback,
+            companion_callback=companion_callback,
+            contacts_callback=contacts_callback,
+            app_info_callback=app_info_callback,
+            view_data_callback=view_data_callback,
+            config_callback=config_callback,
+            dashboard_summary_provider=dashboard_summary_provider,
+            exit_callback=lambda: show_exit_confirmation(menu),
+        )
         if startup_callback:
             startup_callback(menu)
         menu.mainloop()
+        if report_failed is not None and report_failed():
+            raise RuntimeError("Protected callback reporting failed.")
     finally:
-        # Never release the (future) protected lease with an active worker.
+        # Drain the recording worker before the synchronous callback returns.
         # Workers never call Tk, so waiting after mainloop exit is safe.
-        activity.shutdown()
-        try:
-            if menu.winfo_exists():
-                menu.destroy()
-        except tk.TclError:
-            pass  # The root may already have been destroyed by normal exit.
+        if activity is not None:
+            activity.shutdown()
+        # A normal close already destroyed this root. Otherwise attempt its
+        # destruction; do not silently report a Tcl cleanup failure as success.
+        menu.destroy()

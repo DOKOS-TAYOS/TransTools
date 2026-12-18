@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,7 +13,13 @@ from uuid import UUID, uuid4
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
 
-from core import protected_state_store
+import config.theme as theme
+from config.protected_preferences import ProtectedPreferences, ProtectedPreferencesStore
+from config.runtime_preferences import (
+    get_active_protected_preferences,
+    protected_runtime_preferences,
+)
+from core import protected_startup, protected_state_store
 from core.legacy_profile_migration import stage_fresh_profile
 from core.protected_profile_selection import (
     ACTIVITY_LOCK,
@@ -21,7 +29,11 @@ from core.protected_profile_selection import (
     SelectionCondition,
 )
 from core.protected_repository import ProtectedApplicationRepository
-from core.protected_startup import run_protected_app_session
+from core.protected_startup import (
+    ProtectedSessionOutcome,
+    run_bounded_protected_app_session,
+    run_protected_app_session,
+)
 from core.service import AppService
 from utils import DataStoreError
 
@@ -325,3 +337,141 @@ def test_protected_app_runner_rejects_empty_registry_before_service(
     with pytest.raises(DataStoreError):
         run_protected_app_session(registry, unexpected, contacts_path=tmp_path / "contacts.json")
     assert _bytes(root) == before
+
+
+class _UnformattableError(RuntimeError):
+    def __str__(self) -> str:
+        raise AssertionError("The protected entry must not format this exception.")
+
+
+@pytest.mark.parametrize(
+    "failure", ["none", "open", "construct", "callback", "interrupt", "exit", "release", "scope"],
+)
+def test_bounded_entry_wraps_lease_and_all_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], failure: str,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    prefs_dir = tmp_path / "preferences"
+    prefs_dir.mkdir()
+    store = ProtectedPreferencesStore(prefs_dir)
+    preferences = ProtectedPreferences(language="en", record_duration_sec=15)
+    store.save(store.load(), preferences)
+    snapshot = store.load()
+    contacts = tmp_path / "contacts.json"
+    contacts.write_text("[]", encoding="utf-8")
+    seen: list[tuple[str, ProtectedPreferences | None]] = []
+    repositories: list[ProtectedApplicationRepository] = []
+    original_session = registry.open_selected_session
+
+    @contextmanager
+    def observed_session() -> Iterator[ProtectedApplicationRepository]:
+        seen.append(("open", get_active_protected_preferences()))
+        if failure == "open":
+            raise _UnformattableError()
+        try:
+            with original_session() as repository:
+                repositories.append(repository)
+                yield repository
+        finally:
+            seen.append(("release", get_active_protected_preferences()))
+        if failure == "release":
+            raise _UnformattableError()
+
+    @contextmanager
+    def broken_scope(prefs: ProtectedPreferences) -> Iterator[None]:
+        with protected_runtime_preferences(prefs):
+            yield
+        seen.append(("scope-exit", get_active_protected_preferences()))
+        raise _UnformattableError()
+
+    def construct(*_args: object, **_kwargs: object) -> AppService:
+        seen.append(("construct", get_active_protected_preferences()))
+        raise _UnformattableError()
+
+    def run(service: AppService) -> None:
+        seen.append(("callback", get_active_protected_preferences()))
+        assert service.contacts_path == contacts
+        assert service.needs_onboarding()
+        if failure == "callback":
+            raise _UnformattableError()
+        if failure == "interrupt":
+            raise KeyboardInterrupt("synthetic private interruption")
+        if failure == "exit":
+            raise SystemExit("synthetic private exit")
+
+    monkeypatch.setattr(registry, "open_selected_session", observed_session)
+    if failure == "construct":
+        monkeypatch.setattr("core.service.AppService", construct)
+    if failure == "scope":
+        monkeypatch.setattr(protected_startup, "protected_runtime_preferences", broken_scope)
+    outcome = run_bounded_protected_app_session(
+        registry, run, contacts_path=contacts, preferences_store=store,
+    )
+    expected_outcome = (
+        ProtectedSessionOutcome.COMPLETED if failure == "none" else ProtectedSessionOutcome.FAILED
+    )
+    assert outcome is expected_outcome
+    expected: list[tuple[str, ProtectedPreferences | None]] = [("open", preferences)]
+    if failure != "open":
+        expected.extend([
+            ("construct" if failure == "construct" else "callback", preferences),
+            ("release", preferences),
+        ])
+    if failure == "scope":
+        expected.append(("scope-exit", None))
+    assert seen == expected
+    assert get_active_protected_preferences() is None
+    assert store.load() == snapshot
+    for repo in repositories:
+        with pytest.raises(DataStoreError, match="session is closed"):
+            repo.load()
+    with ProtectedProfileSelection(registry.root, protector).open_selected_session() as peer:
+        assert peer.load()["profile"]["onboarding_completed"] is False
+    output = capsys.readouterr()
+    assert output.out == output.err == ""
+
+
+@pytest.mark.parametrize("failure", ["preferences", "theme", "nested"])
+def test_bounded_entry_refuses_before_registry_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    root = tmp_path / "registry"
+    registry, _, _ = _registry(root)
+    prefs_dir = tmp_path / "preferences"
+    prefs_dir.mkdir()
+    store = ProtectedPreferencesStore(prefs_dir)
+    if failure == "preferences":
+        store.path.write_text("synthetic-invalid-preferences", encoding="utf-8")
+    if failure == "theme":
+        def fail_refresh() -> None:
+            raise _UnformattableError()
+
+        monkeypatch.setattr(theme, "refresh_theme", fail_refresh)
+    before = _bytes(root)
+    attempted: list[str] = []
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        attempted.append("unexpected")
+        raise AssertionError("Must refuse before registry entry and callback.")
+
+    monkeypatch.setattr(registry, "open_selected_session", unexpected)
+
+    def attempt() -> ProtectedSessionOutcome:
+        return run_bounded_protected_app_session(
+            registry, unexpected, contacts_path=tmp_path / "contacts.json",
+            preferences_store=store,
+        )
+
+    if failure == "nested":
+        outer = ProtectedPreferences(language="en")
+        with protected_runtime_preferences(outer):
+            assert attempt() is ProtectedSessionOutcome.FAILED
+            assert get_active_protected_preferences() is outer
+    else:
+        assert attempt() is ProtectedSessionOutcome.FAILED
+    assert get_active_protected_preferences() is None
+    assert attempted == []
+    assert _bytes(root) == before
+    if failure == "preferences":
+        assert store.path.read_text(encoding="utf-8") == "synthetic-invalid-preferences"

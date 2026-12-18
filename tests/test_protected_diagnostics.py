@@ -155,13 +155,15 @@ def test_protected_root_receives_only_bounded_callback_message(
     original = root.report_callback_exception
     show = MagicMock()
     monkeypatch.setattr(error_reporting.messagebox, "showerror", show)
-    error_reporting.install_protected_callback_handler(root)
+    assert error_reporting.install_protected_callback_handler(root) is None
     assert root.report_callback_exception is original
     with protected_runtime_preferences(ProtectedPreferences(language="en")):
-        error_reporting.install_protected_callback_handler(root)
+        failed = error_reporting.install_protected_callback_handler(root)
+        assert failed is not None and not failed()
         assert root.report_callback_exception is not original
         root.report_callback_exception(*_callback_error())
         show.assert_called_once_with(t("error.generic"), t("error.protected.callback"), parent=root)
+        assert not failed()
         root_mock.quit.assert_not_called()
         root_mock.destroy.assert_not_called()
 
@@ -180,7 +182,8 @@ def test_callback_reporter_is_not_reentrant_or_forcibly_destructive(
     show = MagicMock(side_effect=reenter)
     monkeypatch.setattr(error_reporting.messagebox, "showerror", show)
     with protected_runtime_preferences(ProtectedPreferences()):
-        error_reporting.install_protected_callback_handler(root)
+        failed = error_reporting.install_protected_callback_handler(root)
+        assert failed is not None and not failed()
         root.report_callback_exception(*error)
         show.assert_called_once()
         root_mock.quit.assert_not_called()
@@ -189,5 +192,8 @@ def test_callback_reporter_is_not_reentrant_or_forcibly_destructive(
         root.report_callback_exception(*error)
         root_mock.quit.assert_called_once()
         root_mock.destroy.assert_not_called()
+        assert failed()
+        root.report_callback_exception(*error)
+        root_mock.quit.assert_called_once()
     captured = capsys.readouterr()
     assert captured.out == captured.err == ""
