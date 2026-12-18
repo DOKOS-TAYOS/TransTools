@@ -6,6 +6,7 @@ from datetime import date
 from tkinter import BooleanVar, IntVar, StringVar, Toplevel, messagebox, ttk
 
 from config import UI_STYLE
+from config.runtime_preferences import get_active_protected_preferences
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from frontend.date_widgets import create_date_entry
@@ -67,7 +68,11 @@ def show_onboarding_dialog(parent, app_service=None) -> bool:
     )
     welcome_body_label.pack(anchor="w", fill="x")
     privacy_label = ttk.Label(
-        s1, text=t("onboarding.privacy_hint"), wraplength=680, justify="left"
+        s1, text=t(
+            "onboarding.privacy_hint.protected"
+            if get_active_protected_preferences() is not None
+            else "onboarding.privacy_hint"
+        ), wraplength=680, justify="left"
     )
     privacy_label.pack(anchor="w", fill="x", pady=(8, 0))
     ttk.Label(s1, text=t("onboarding.help_title")).pack(anchor="w", pady=(12, 6))
