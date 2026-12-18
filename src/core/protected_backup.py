@@ -129,10 +129,12 @@ def read_archive(path: Path, password: str) -> dict[str, bytes]:
 
 def read_portable_archive(path: Path, password: str) -> dict[str, bytes]:
     """Authenticate either version for direct protected staging, never legacy restore."""
-    return _decode_archive(
-        _read_bounded(path, _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE),
-        password, allow_v2=True,
-    )
+    return decode_portable_archive(read_portable_envelope(path), password)
+
+
+def read_portable_envelope(path: Path) -> bytes:
+    """Read bounded ciphertext for exact review; bytes are not yet authenticated."""
+    return _read_bounded(path, _MAX_ARCHIVE_BYTES + _HEADER_SIZE + _TAG_SIZE)
 
 
 def decode_portable_archive(data: bytes, password: str) -> dict[str, bytes]:

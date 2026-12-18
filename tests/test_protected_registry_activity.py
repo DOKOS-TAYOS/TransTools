@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import subprocess
 import sys
 import wave
@@ -23,7 +25,7 @@ from config.runtime_preferences import (
 )
 from core import protected_profile_selection, protected_startup, protected_state_store
 from core.legacy_profile_migration import stage_fresh_profile
-from core.protected_backup import read_portable_archive
+from core.protected_backup import make_archive, make_portable_archive, read_portable_archive
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_profile_selection import (
     ACTIVITY_LOCK,
@@ -621,3 +623,214 @@ def test_backup_review_refuses_internal_unsafe_and_missing_history_paths(tmp_pat
     with pytest.raises(DataStoreError, match="lock is missing"):
         registry.review_selected_backup(tmp_path / "external.ttbackup")
     assert not stage.lock_path.exists() and _bytes(registry.root) == before
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_reviewed_restore_roundtrip_is_inactive_and_holds_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int,
+) -> None:
+    registry, slot, protector = _registry(tmp_path / "registry")
+    peer = ProtectedProfileSelection(registry.root, protector)
+    audio = BytesIO()
+    with wave.open(audio, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(8000)
+        stream.writeframes(b"\x00\x00\x01\x00" * 250)
+    with registry.open_selected_session() as repository:
+        state = repository.load()
+        state["profile"]["first_name"] = "synthetic-restore"
+        repository.save(state)
+        repository.append_recording(audio.getvalue())
+    contents = snapshot_completed_stage(registry._stage(slot))
+    backup = tmp_path / "synthetic.ttbackup"
+    if version == 1:
+        # Synthetic legacy fixture only; the restore implementation never writes plaintext.
+        legacy = tmp_path / "synthetic-legacy"
+        for name, value in contents.items():
+            path = legacy / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(value)
+        backup.write_bytes(make_archive(legacy, _BACKUP_PASSWORD))
+    else:
+        backup.write_bytes(make_portable_archive(contents, _BACKUP_PASSWORD))
+    ciphertext = backup.read_bytes()
+    before = _bytes(registry.root)
+    target_id = uuid4()
+    target = registry.root / SLOTS_DIRECTORY / target_id.hex
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target_id)
+    assert plan.ready and not target.exists() and _bytes(registry.root) == before
+    assert str(backup) not in repr(plan) and str(registry.root) not in repr(plan)
+    assert _BACKUP_PASSWORD not in repr(plan) and "synthetic-restore" not in repr(plan)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+    stage = protected_profile_selection.stage_authenticated_snapshot
+    observed: list[bool] = []
+
+    def checked_stage(
+        snapshot: dict[str, bytes], destination: Path,
+        key_protector: protected_state_store.ProfileKeyProtector,
+    ) -> protected_state_store.ProtectedSnapshot:
+        with pytest.raises(DataStoreError, match="locked"):
+            with peer.open_selected_session():
+                pytest.fail("The restore must own the outer activity lease.")
+        observed.append(True)
+        return stage(snapshot, destination, key_protector)
+
+    monkeypatch.setattr(protected_profile_selection, "stage_authenticated_snapshot", checked_stage)
+    result = registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert observed == [True] and result.ready and result.slot_id == target_id
+    assert result.profile_id != plan.current.profile_id
+    assert snapshot_completed_stage(registry._stage(target_id)) == contents
+    assert backup.read_bytes() == ciphertext
+    after = _bytes(registry.root)
+    assert {path: after[path] for path in before} == before
+    assert not list(target.rglob("patient_*.json")) and not list(target.rglob(".voice_metrics.key"))
+    assert not list(target.rglob("*.wav"))
+    assert registry.open_selected()._profile_id == plan.current.profile_id
+    # Selecting the restored profile is another separately reviewed action.
+    switch = registry.review_reselection(target_id)
+    assert switch.ready and switch.target == result
+
+
+def test_reviewed_restore_refuses_cancel_busy_wrong_password_changed_archive_and_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, slot, protector = _registry(tmp_path / "registry")
+    backup = tmp_path / "synthetic.ttbackup"
+    backup.write_bytes(make_portable_archive(
+        snapshot_completed_stage(registry._stage(slot)), _BACKUP_PASSWORD,
+    ))
+    original = backup.read_bytes()
+    target_id = uuid4()
+    target = registry.root / SLOTS_DIRECTORY / target_id.hex
+    with pytest.raises(DataStoreError):
+        registry.review_restore_to_new_slot(backup, "wrong-password", target_id)
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target_id)
+    before = _bytes(registry.root)
+    with pytest.raises(DataStoreError, match="Confirm"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=False)
+    with pytest.raises(DataStoreError):
+        registry.restore_to_new_slot(plan, "wrong-password", confirmed=True)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+    with ProtectedProfileSelection(registry.root, protector).open_selected_session():
+        with pytest.raises(DataStoreError, match="locked"):
+            registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    backup.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with pytest.raises(DataStoreError, match="changed"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert not target.exists() and _bytes(registry.root) == before
+    backup.write_bytes(original)
+    target.mkdir()
+    (target / "competing.txt").write_bytes(b"synthetic competing stage")
+    with pytest.raises(DataStoreError, match="exists"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert (target / "competing.txt").read_bytes() == b"synthetic competing stage"
+    assert backup.read_bytes() == original
+
+
+def test_reviewed_restore_refuses_unready_archive_without_staging(tmp_path: Path) -> None:
+    registry, slot, _ = _registry(tmp_path / "registry")
+    contents = snapshot_completed_stage(registry._stage(slot))
+    history = json.loads(contents["patient_history.json"])
+    history["records"]["voice"] = [{"audio_saved_path": "synthetic-legacy-reference"}]
+    contents["patient_history.json"] = json.dumps(history).encode()
+    contents["audio/invalid.wav"] = b"synthetic non-WAV"
+    backup = tmp_path / "unready.ttbackup"
+    backup.write_bytes(make_portable_archive(contents, _BACKUP_PASSWORD))
+    target = uuid4()
+    before = _bytes(registry.root)
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target)
+    assert not plan.ready and plan.unresolved_references == plan.invalid_recordings == 1
+    with pytest.raises(DataStoreError, match="Resolve"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert _bytes(registry.root) == before
+
+
+def test_reviewed_restore_binds_registry_and_current_revision(tmp_path: Path) -> None:
+    registry, slot, protector = _registry(tmp_path / "registry")
+    backup = tmp_path / "synthetic.ttbackup"
+    backup.write_bytes(make_portable_archive(
+        snapshot_completed_stage(registry._stage(slot)), _BACKUP_PASSWORD,
+    ))
+    target = uuid4()
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target)
+    copied = tmp_path / "separate-registry"
+    shutil.copytree(registry.root, copied)
+    other = ProtectedProfileSelection(copied, protector)
+    before = _bytes(copied)
+    with pytest.raises(DataStoreError, match="registry differs"):
+        other.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert _bytes(copied) == before
+    with registry.open_selected_session() as repository:
+        state = repository.load()
+        state["profile"]["first_name"] = "synthetic-newer"
+        repository.save(state)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target)
+    alternative = uuid4()
+    stage_fresh_profile(registry.root / SLOTS_DIRECTORY / alternative.hex, protector)
+    registry.reselect(registry.review_reselection(alternative), confirmed=True)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert not (registry.root / SLOTS_DIRECTORY / target.hex).exists()
+
+
+def test_reviewed_restore_uncertain_stage_is_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, slot, _ = _registry(tmp_path / "registry")
+    contents = snapshot_completed_stage(registry._stage(slot))
+    backup = tmp_path / "synthetic.ttbackup"
+    backup.write_bytes(make_portable_archive(contents, _BACKUP_PASSWORD))
+    original = backup.read_bytes()
+    target_id = uuid4()
+    plan = registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target_id)
+    before = _bytes(registry.root)
+    stage = protected_profile_selection.stage_authenticated_snapshot
+
+    def change_after_stage(
+        snapshot: dict[str, bytes], destination: Path,
+        key_protector: protected_state_store.ProfileKeyProtector,
+    ) -> protected_state_store.ProtectedSnapshot:
+        result = stage(snapshot, destination, key_protector)
+        # Simulate another writer altering the external archive after staging.
+        backup.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        return result
+
+    monkeypatch.setattr(
+        protected_profile_selection, "stage_authenticated_snapshot", change_after_stage,
+    )
+    with pytest.raises(DataStoreError, match="preserve the new stage"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert snapshot_completed_stage(registry._stage(target_id)) == contents
+    assert backup.read_bytes() != original  # Preserve competing bytes, not an automatic rollback.
+    after = _bytes(registry.root)
+    assert {path: after[path] for path in before} == before
+    with pytest.raises(DataStoreError, match="exists"):
+        registry.restore_to_new_slot(plan, _BACKUP_PASSWORD, confirmed=True)
+    with registry.open_selected_session() as repository:
+        assert repository._profile_id == plan.current.profile_id
+
+
+def test_restore_review_refuses_unsafe_source_or_missing_selector_history(tmp_path: Path) -> None:
+    registry, slot, _ = _registry(tmp_path / "registry")
+    backup = tmp_path / "synthetic.ttbackup"
+    backup.write_bytes(make_portable_archive(
+        snapshot_completed_stage(registry._stage(slot)), _BACKUP_PASSWORD,
+    ))
+    for path in (
+        Path("relative.ttbackup"),
+        tmp_path / "absent.ttbackup",
+        registry.root / "inside.ttbackup",
+    ):
+        with pytest.raises(DataStoreError):
+            registry.review_restore_to_new_slot(path, _BACKUP_PASSWORD, uuid4())
+    with pytest.raises(DataStoreError, match="exists"):
+        registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, slot)
+    lock = registry._selector().lock_path
+    lock.unlink()
+    before = _bytes(registry.root)
+    with pytest.raises(DataStoreError):
+        registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, uuid4())
+    assert not lock.exists() and _bytes(registry.root) == before

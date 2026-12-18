@@ -23,7 +23,13 @@ from uuid import UUID
 
 from core import protected_state_store
 from core.active_profile_crypto import open_profile_data
-from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX, stage_fresh_profile
+from core.legacy_profile_migration import (
+    AUDIO_REFERENCE_PREFIX,
+    stage_authenticated_snapshot,
+    stage_fresh_profile,
+    validate_legacy_snapshot,
+)
+from core.protected_backup import decode_portable_archive, read_portable_envelope
 from core.protected_profile_backup import (
     _prepare_backup_envelope,
     _publish_backup_envelope,
@@ -112,6 +118,29 @@ class SelectedBackupPlan:
     selector_revision: str
     stage: ProfileSelectionPlan
     destination: Path = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SelectedRestorePlan:
+    """Review of exact ciphertext and one absent inactive slot in a healthy registry."""
+
+    selector_id: UUID
+    selector_revision: str
+    current: ProfileSelectionPlan
+    target_slot_id: UUID
+    registry_root: Path = field(repr=False)
+    source: Path = field(repr=False)
+    archive_sha256: str
+    archive_size: int
+    unresolved_references: int
+    invalid_recordings: int
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.current.ready and self.unresolved_references == 0
+            and self.invalid_recordings == 0
+        )
 
 
 @dataclass(frozen=True)
@@ -658,8 +687,8 @@ class ProtectedProfileSelection:
             if selector.load(existing_lock_only=True) != committed:
                 raise DataStoreError("Protected selection changed while opening; inspect it again.")
 
-    def _backup_destination(self, destination: Path) -> Path:
-        """Require a new explicit archive outside the whole dedicated registry."""
+    def _external_backup_path(self, destination: Path) -> Path:
+        """Require an explicit archive path outside the whole dedicated registry."""
         if (
             not isinstance(destination, Path) or not destination.is_absolute()
             or ".." in destination.parts or destination.suffix.lower() != ".ttbackup"
@@ -673,25 +702,34 @@ class ProtectedProfileSelection:
         if canonical.is_relative_to(self._root()):
             raise DataStoreError("Backup destination must be outside the protected registry.")
         protected_state_store._check_path(canonical)
+        return canonical
+
+    def _backup_destination(self, destination: Path) -> Path:
+        canonical = self._external_backup_path(destination)
         if canonical.exists():
             raise DataStoreError("Backup destination already exists.")
         return canonical
+
+    def _review_current_selection(self) -> tuple[ProtectedSnapshot, ProfileSelectionPlan]:
+        """Read-only review of the exact healthy selection and existing stage lock."""
+        selector = self._selector()
+        selected, slot_id, profile_id = self._read_selection(selector)
+        stage = self._stage(slot_id)
+        protected_state_store._check_path(stage.lock_path)
+        if not stage.lock_path.is_file():
+            raise DataStoreError("Selected protected profile lock is missing; review recovery.")
+        reviewed = self._review_stage(slot_id)
+        if reviewed.profile_id != profile_id or not reviewed.ready:
+            raise DataStoreError("Selected protected stage is not ready.")
+        if selector.load(existing_lock_only=True) != selected:
+            raise DataStoreError("Protected selection changed; inspect it again.")
+        return selected, reviewed
 
     def review_selected_backup(self, destination: Path) -> SelectedBackupPlan:
         """Read-only review with all writers closed; never hold a lease over consent."""
         try:
             destination = self._backup_destination(destination)
-            selector = self._selector()
-            selected, slot_id, profile_id = self._read_selection(selector)
-            stage = self._stage(slot_id)
-            protected_state_store._check_path(stage.lock_path)
-            if not stage.lock_path.is_file():
-                raise DataStoreError("Selected protected profile lock is missing; review recovery.")
-            reviewed = self._review_stage(slot_id)
-            if reviewed.profile_id != profile_id or not reviewed.ready:
-                raise DataStoreError("Selected protected stage is not ready for backup.")
-            if selector.load(existing_lock_only=True) != selected:
-                raise DataStoreError("Protected selection changed; inspect it again.")
+            selected, reviewed = self._review_current_selection()
             if self._backup_destination(destination) != destination:
                 raise DataStoreError("Backup destination changed; inspect it again.")
             return SelectedBackupPlan(
@@ -750,6 +788,145 @@ class ProtectedProfileSelection:
                     return _publish_backup_envelope(destination, envelope)
         except OSError:
             raise DataStoreError("Protected backup could not be published.") from None
+
+    def _restore_target(self, slot_id: UUID) -> Path:
+        if not isinstance(slot_id, UUID):
+            raise DataStoreError("Choose an explicit opaque restore slot.")
+        slots = _safe_directory(self._root() / SLOTS_DIRECTORY)
+        target = slots / slot_id.hex
+        if target.exists() or target.is_symlink() or target.is_junction():
+            raise DataStoreError("Restore slot already exists; preserve it for review.")
+        return target
+
+    def _restore_source(self, source: Path) -> Path:
+        canonical = self._external_backup_path(source)
+        if not canonical.is_file():
+            raise DataStoreError("Backup source is missing or unsafe.")
+        return canonical
+
+    @staticmethod
+    def _restore_readiness(contents: dict[str, bytes]) -> tuple[int, int]:
+        """Assess the authenticated logical archive without staging or resolving paths."""
+        documents = validate_legacy_snapshot(contents)
+        audio = {name: data for name, data in contents.items() if name.startswith("audio/")}
+        validate_application_documents(documents, audio)
+        history = json.loads(documents["patient_history.json"])
+        unresolved = sum(
+            1 for row in history["records"].get("voice", [])
+            if row.get("audio_saved_path") is not None
+            and not row["audio_saved_path"].startswith(AUDIO_REFERENCE_PREFIX)
+        )
+        invalid = 0
+        for recording in audio.values():
+            try:
+                validate_recorded_wav(recording)
+            except DataStoreError:
+                invalid += 1
+        return unresolved, invalid
+
+    @staticmethod
+    def _require_restore_password(password: str) -> None:
+        # Reading old archives does not impose the current export minimum.
+        if type(password) is not str or not 1 <= len(password) <= 1024:
+            raise DataStoreError("Supply the archive password.")
+
+    def review_restore_to_new_slot(
+        self, source: Path, password: str, slot_id: UUID,
+    ) -> SelectedRestorePlan:
+        """Authenticate and review a portable archive, without creating any stage."""
+        self._require_restore_password(password)
+        try:
+            root = self._root()
+            source = self._restore_source(source)
+            self._restore_target(slot_id)
+            selected, current = self._review_current_selection()
+            envelope = read_portable_envelope(source)
+            contents = decode_portable_archive(envelope, password)
+            unresolved, invalid = self._restore_readiness(contents)
+            if self._root() != root or self._review_current_selection() != (selected, current):
+                raise DataStoreError("Protected selection changed; inspect it again.")
+            self._restore_target(slot_id)
+            if (
+                self._restore_source(source) != source
+                or read_portable_envelope(source) != envelope
+            ):
+                raise DataStoreError("Backup source changed; inspect it again.")
+            return SelectedRestorePlan(
+                selected.profile_id, selected.revision, current, slot_id, root, source,
+                hashlib.sha256(envelope).hexdigest(), len(envelope), unresolved, invalid,
+            )
+        except OSError:
+            raise DataStoreError("Protected restore review could not be completed.") from None
+
+    def restore_to_new_slot(
+        self, plan: SelectedRestorePlan, password: str, *, confirmed: bool,
+    ) -> ProfileSelectionPlan:
+        """Stage exact reviewed bytes under the closed-session activity lease.
+
+        Do not hold the current stage lock while building the independent new
+        stage. Recheck current selection and archive before and after staging.
+        Never select the result or delete a partial/uncertain stage.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed encrypted restore.")
+        if (
+            type(plan) is not SelectedRestorePlan
+            or type(plan.current) is not ProfileSelectionPlan or not plan.ready
+        ):
+            raise DataStoreError("Resolve protected restore review issues before staging.")
+        self._require_restore_password(password)
+        try:
+            if self._root() != plan.registry_root:
+                raise DataStoreError("Protected restore registry differs; inspect it again.")
+            selected, slot_id, profile_id = self._read_selection(self._selector())
+            if (
+                selected.profile_id != plan.selector_id
+                or selected.revision != plan.selector_revision
+                or slot_id != plan.current.slot_id or profile_id != plan.current.profile_id
+            ):
+                raise DataStoreError("Protected restore plan is stale; inspect again.")
+            with self._activity():
+                if self._review_current_selection() != (selected, plan.current):
+                    raise DataStoreError("Protected restore plan is stale; inspect again.")
+                target = self._restore_target(plan.target_slot_id)
+                source = self._restore_source(plan.source)
+                envelope = read_portable_envelope(source)
+                if (
+                    source != plan.source or len(envelope) != plan.archive_size
+                    or hashlib.sha256(envelope).hexdigest() != plan.archive_sha256
+                ):
+                    raise DataStoreError("Backup source changed; inspect it again.")
+                contents = decode_portable_archive(envelope, password)
+                if self._restore_readiness(contents) != (0, 0):
+                    raise DataStoreError("Resolve protected restore review issues before staging.")
+                if (
+                    self._root() != plan.registry_root
+                    or self._review_current_selection() != (selected, plan.current)
+                    or self._restore_target(plan.target_slot_id) != target
+                    or self._restore_source(source) != source
+                    or read_portable_envelope(source) != envelope
+                ):
+                    raise DataStoreError("Protected restore plan is stale; inspect again.")
+                staged = stage_authenticated_snapshot(contents, target, self._protector)
+                reviewed = self._review_stage(plan.target_slot_id)
+                if (
+                    not reviewed.ready or reviewed.profile_id == plan.current.profile_id
+                    or reviewed.profile_id != staged.profile_id
+                    or reviewed.revision != staged.revision
+                    or snapshot_completed_stage(
+                        self._stage(plan.target_slot_id), expected_revision=staged.revision,
+                    ) != contents
+                    or self._root() != plan.registry_root
+                    or self._review_current_selection() != (selected, plan.current)
+                    or self._restore_source(source) != source
+                    or read_portable_envelope(source) != envelope
+                ):
+                    raise DataStoreError("Restore could not be verified; preserve the new stage.")
+                return reviewed
+        except OSError:
+            raise DataStoreError(
+                "Protected restore could not be completed; preserve the stage."
+            ) from None
 
     def open_selected(self) -> ProtectedApplicationRepository:
         """Open only the authenticated selected slot with all writers closed.
