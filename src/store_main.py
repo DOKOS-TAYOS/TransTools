@@ -29,7 +29,7 @@ from utils import DataStoreError
 if TYPE_CHECKING:
     from tkinter import Tk
 
-    from core.protected_state_store import ProfileKeyProtector
+    from core.protected_state_store import ProfileKeyProtector, ProtectedSnapshot
     from core.service import AppService
 
 
@@ -38,6 +38,7 @@ class LaunchOutcome(StrEnum):
     CANCELLED = "cancelled"
     BLOCKED = "blocked"
     SESSION_FAILED = "session-failed"
+    ADMIN_FAILED = "admin-failed"
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,9 @@ def launch_store(
     *,
     confirm: Callable[[str, UUID | None], bool],
     run: Callable[[AppService, ProtectedPreferencesStore], None],
+    administer: Callable[
+        [ProtectedProfileSelection, ProtectedPreferencesStore], ProtectedSnapshot | None
+    ] | None = None,
 ) -> LaunchOutcome:
     """One bounded launch, no implicit fallback, deletion or retry.
 
@@ -131,11 +135,12 @@ def launch_store(
     The initial creation and selection decisions are deliberately distinct.
     """
     session_attempted = False
+    administration_attempted = False
     try:
         exists = _layout_exists(paths)
         selection = ProtectedProfileSelection(paths.registry, protector)
         if not exists:
-            if not confirm("create", None):
+            if not confirm("prepare" if administer is not None else "create", None):
                 return LaunchOutcome.CANCELLED
             _create_layout(paths)
             new_confirmed = True
@@ -145,27 +150,21 @@ def launch_store(
         preferences = ProtectedPreferencesStore(paths.preferences)
         # Reject malformed preferences before creating/selecting a profile.
         preferences.load()
-        condition = selection.inspect_selection()
-        if condition is SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE:
-            if not new_confirmed and not confirm("create", None):
+        expected_selection: ProtectedSnapshot | None = None
+        if administer is not None:
+            # Administration owns a separate Tk lifetime, before any AppService
+            # or protected session. Explicit open is the only success route.
+            administration_attempted = True
+            expected_selection = administer(selection, preferences)
+            administration_attempted = False
+            if expected_selection is None:
                 return LaunchOutcome.CANCELLED
-            plan = selection.stage_fresh_initial(uuid4(), confirmed=True)
-            if not confirm("select", plan.slot_id):
-                return LaunchOutcome.CANCELLED
-            selection.select_initial(plan, confirmed=True)
-        elif condition is SelectionCondition.HISTORY_AMBIGUOUS:
-            # A cancelled first selection may leave a complete stage.
-            # Missing history can also represent damage: explicitly review a
-            # single slot and never create, assume prior identity or repair.
-            slot_id = _single_reviewable_slot(paths)
-            plan = selection.review_initial(slot_id)
-            if not plan.ready:
+            if selection.inspect_selection() is not SelectionCondition.AUTHENTICATED_MARKER:
                 return LaunchOutcome.BLOCKED
-            if not confirm("review", plan.slot_id):
-                return LaunchOutcome.CANCELLED
-            selection.select_initial(plan, confirmed=True)
-        elif condition is not SelectionCondition.AUTHENTICATED_MARKER:
-            return LaunchOutcome.BLOCKED
+        else:
+            outcome = _prepare_initial_selection(selection, paths, confirm, new_confirmed)
+            if outcome is not None:
+                return outcome
 
         session_attempted = True
         outcome = run_bounded_protected_app_session(
@@ -173,15 +172,55 @@ def launch_store(
             lambda service: run(service, preferences),
             contacts_path=paths.contacts,
             preferences_store=preferences,
+            expected_selection=expected_selection,
         )
         if outcome is ProtectedSessionOutcome.COMPLETED:
             return LaunchOutcome.COMPLETED
         return LaunchOutcome.SESSION_FAILED
     except BaseException:
-        return LaunchOutcome.SESSION_FAILED if session_attempted else LaunchOutcome.BLOCKED
+        if session_attempted:
+            return LaunchOutcome.SESSION_FAILED
+        if administration_attempted:
+            return LaunchOutcome.ADMIN_FAILED
+        return LaunchOutcome.BLOCKED
+
+
+def _prepare_initial_selection(
+    selection: ProtectedProfileSelection, paths: StorePaths,
+    confirm: Callable[[str, UUID | None], bool], new_confirmed: bool,
+) -> LaunchOutcome | None:
+    """Original minimal source-entry path used by synthetic/injected callers."""
+    condition = selection.inspect_selection()
+    if condition is SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE:
+        if not new_confirmed and not confirm("create", None):
+            return LaunchOutcome.CANCELLED
+        plan = selection.stage_fresh_initial(uuid4(), confirmed=True)
+        if not confirm("select", plan.slot_id):
+            return LaunchOutcome.CANCELLED
+        selection.select_initial(plan, confirmed=True)
+    elif condition is SelectionCondition.HISTORY_AMBIGUOUS:
+        # A cancelled first selection may leave a complete stage.
+        # Missing history can also represent damage: explicitly review a
+        # single slot and never create, assume prior identity or repair.
+        slot_id = _single_reviewable_slot(paths)
+        plan = selection.review_initial(slot_id)
+        if not plan.ready:
+            return LaunchOutcome.BLOCKED
+        if not confirm("review", plan.slot_id):
+            return LaunchOutcome.CANCELLED
+        selection.select_initial(plan, confirmed=True)
+    elif condition is not SelectionCondition.AUTHENTICATED_MARKER:
+        return LaunchOutcome.BLOCKED
+    return None
 
 
 _PROMPTS = {
+    "prepare": (
+        "¿Preparar la ubicación local protegida? Después podrás crear un perfil vacío, "
+        "restaurar una copia o importar datos anteriores. No se copiará nada automáticamente.\n\n"
+        "Prepare protected local storage? You can then create an empty profile, restore a "
+        "backup or import legacy data. Nothing is copied automatically."
+    ),
     "create": (
         "¿Crear un perfil local protegido nuevo y vacío? No se copiarán datos antiguos.\n\n"
         "Create a new empty protected local profile? Existing data will not be copied."
@@ -228,6 +267,14 @@ def _run_menu(service: AppService, preferences: ProtectedPreferencesStore) -> No
     )
 
 
+def _administer(
+    selection: ProtectedProfileSelection, preferences: ProtectedPreferencesStore,
+) -> ProtectedSnapshot | None:
+    from frontend.ui_dialogs.protected_administration_dialog import show_store_administration
+
+    return show_store_administration(selection, preferences)
+
+
 def main() -> int:
     """Windows-only candidate entry; bounded status without raw diagnostics."""
     try:
@@ -236,10 +283,11 @@ def main() -> int:
             WindowsUserKeyProtector(),
             confirm=_confirm,
             run=_run_menu,
+            administer=_administer,
         )
     except BaseException:
         outcome = LaunchOutcome.BLOCKED
-    if outcome is LaunchOutcome.SESSION_FAILED:
+    if outcome in (LaunchOutcome.SESSION_FAILED, LaunchOutcome.ADMIN_FAILED):
         # Do not open another Tk window or pump callbacks after uncertain cleanup.
         return 1
     if outcome is LaunchOutcome.BLOCKED:

@@ -23,6 +23,7 @@ from config.runtime_preferences import (
 )
 from core.protected_profile_selection import ProtectedProfileSelection, SelectionCondition
 from core.protected_repository import ProtectedApplicationRepository
+from core.protected_state_store import ProtectedSnapshot
 from utils import DataStoreError
 
 if TYPE_CHECKING:
@@ -90,6 +91,7 @@ def run_protected_app_session(
     run: Callable[[AppService], None],
     *,
     contacts_path: Path,
+    expected_selection: ProtectedSnapshot | None = None,
 ) -> None:
     """Construct an explicit service inside the authenticated activity lease.
 
@@ -102,7 +104,11 @@ def run_protected_app_session(
     lease even on error. Contacts are explicitly supplied, not inferred from
     the legacy configuration. No singleton is set or returned.
     """
-    with selection.open_selected_session() as repository:
+    session = (
+        selection.open_selected_session() if expected_selection is None
+        else selection.open_selected_session(expected_selection=expected_selection)
+    )
+    with session as repository:
         from core.service import AppService
 
         service = AppService(repository=repository, contacts_path=contacts_path)
@@ -122,6 +128,7 @@ def run_bounded_protected_app_session(
     *,
     contacts_path: Path,
     preferences_store: ProtectedPreferencesStore,
+    expected_selection: ProtectedSnapshot | None = None,
 ) -> ProtectedSessionOutcome:
     """Inactive entry boundary for one explicitly selected protected lifetime.
 
@@ -145,7 +152,9 @@ def run_bounded_protected_app_session(
             return ProtectedSessionOutcome.FAILED
         snapshot = preferences_store.load()
         with protected_runtime_preferences(snapshot.preferences):
-            run_protected_app_session(selection, run, contacts_path=contacts_path)
+            run_protected_app_session(
+                selection, run, contacts_path=contacts_path, expected_selection=expected_selection,
+            )
     except BaseException:
         return ProtectedSessionOutcome.FAILED
     return ProtectedSessionOutcome.COMPLETED
