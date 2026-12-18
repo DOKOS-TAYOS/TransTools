@@ -9,6 +9,7 @@ from config import UI_STYLE
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from frontend.date_widgets import create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_entry, create_spinbox
 from frontend.window_utils import expand_window_size_to_requested_layout, place_window_centered
 from i18n import t
@@ -273,8 +274,9 @@ def show_onboarding_dialog(parent, app_service=None) -> bool:
             dlg.destroy()
         except (ValueError, DataStoreError) as exc:
             logger.exception("Onboarding save failed: %s", exc)
-            status_var.set(str(exc))
-            messagebox.showerror(t("error.generic"), str(exc))
+            message = operation_error_message(exc, "save")
+            status_var.set(message)
+            messagebox.showerror(t("error.generic"), message)
 
     def _cancel() -> None:
         if messagebox.askyesno(t("onboarding.cancel_title"), t("onboarding.cancel_body")):

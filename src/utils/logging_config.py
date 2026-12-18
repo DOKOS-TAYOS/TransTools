@@ -2,11 +2,34 @@
 
 import logging
 import sys
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
 # Will be set after config is loaded
 _logger: Optional[logging.Logger] = None
+
+
+@contextmanager
+def protected_diagnostic_scope() -> Iterator[None]:
+    """Suppress ordinary Python logging and warning output in a protected lifetime.
+
+    The exclusive process-lifetime caller must join its workers before exit.
+    Existing handlers are left in place but normal logging calls, including
+    on worker threads, are disabled; previously written records are not erased.
+    This does not intercept direct handler calls, print/stderr, native code,
+    or uncaught exceptions. It is not a general sandbox.
+    """
+    previous_disable = logging.root.manager.disable
+    try:
+        logging.disable(max(previous_disable, sys.maxsize))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        logging.disable(previous_disable)
 
 
 def setup_logging(

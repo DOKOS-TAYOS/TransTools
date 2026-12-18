@@ -2,8 +2,9 @@
 
 The synchronous caller must own the complete application lifetime: no existing
 legacy UI/service activity, and all workers and windows closed before exit.
-This is a cooperative configuration boundary, not a filesystem sandbox or a
-logging policy. The default launcher does not enter it.
+This is a cooperative configuration boundary, not a filesystem sandbox.
+Ordinary Python diagnostic output is suppressed for its active lifetime.
+The default launcher does not enter it.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from threading import Lock
 
 from config.protected_preferences import ProtectedPreferences
 from utils import ConfigError
+from utils.logging_config import protected_diagnostic_scope
 
 _scope_lock = Lock()
 _active_preferences: ProtectedPreferences | None = None
@@ -53,13 +55,14 @@ def protected_runtime_preferences(preferences: ProtectedPreferences) -> Iterator
         previous_style = UI_STYLE.copy()
         _active_preferences = preferences
     try:
-        refresh_theme()
-        yield
+        with protected_diagnostic_scope():
+            try:
+                refresh_theme()
+                yield
+            finally:
+                # Preserve the shared dict identity held by existing UI modules.
+                UI_STYLE.clear()
+                UI_STYLE.update(previous_style)
     finally:
-        # Preserve the shared dict identity held by existing UI modules.
-        try:
-            UI_STYLE.clear()
-            UI_STYLE.update(previous_style)
-        finally:
-            with _scope_lock:
-                _active_preferences = None
+        with _scope_lock:
+            _active_preferences = None

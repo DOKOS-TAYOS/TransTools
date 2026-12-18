@@ -11,6 +11,7 @@ from PIL import Image, ImageTk
 
 from config import UI_STYLE, __version__
 from config.theme import get_surface_palette, prepare_ttk_window
+from frontend.error_reporting import install_protected_callback_handler
 from frontend.recording_activity import recording_activity_for
 from frontend.ui_dialogs.section_widgets import create_scrollable_content
 from frontend.window_utils import place_window_centered
@@ -188,6 +189,7 @@ def create_main_menu(
 ) -> Tk:
     """Create and display the main menu window."""
     menu = Tk()
+    install_protected_callback_handler(menu)
     prepare_ttk_window(menu)
     palette = get_surface_palette()
 

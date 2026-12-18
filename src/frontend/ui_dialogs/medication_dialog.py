@@ -9,6 +9,7 @@ from config import UI_STYLE
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from frontend.date_widgets import create_date_entry
+from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_entry, create_spinbox
 from frontend.text_widgets import configure_notes_widget
 from frontend.window_utils import expand_window_size_to_requested_layout, place_window_centered
@@ -148,10 +149,10 @@ def show_medication_dialog(parent, app_service=None) -> None:
         except ValueError:
             messagebox.showerror(t("error.generic"), t("medication.invalid_date"))
         except DataStoreError as exc:
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
         except Exception as exc:
             logger.exception("Medication save failed: %s", exc)
-            messagebox.showerror(t("error.generic"), str(exc))
+            messagebox.showerror(t("error.generic"), operation_error_message(exc, "save"))
 
     ttk.Button(frame, text=t("common.save"), command=_save, width=UI_STYLE["button_width"]).grid(
         column=0, row=7, padx=4, pady=8
