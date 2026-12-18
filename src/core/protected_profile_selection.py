@@ -1413,7 +1413,9 @@ class ProtectedProfileSelection:
         return repository
 
     @contextmanager
-    def open_selected_session(self) -> Iterator[ProtectedApplicationRepository]:
+    def open_selected_session(
+        self, *, expected_selection: ProtectedSnapshot | None = None,
+    ) -> Iterator[ProtectedApplicationRepository]:
         """Hold the registry activity lease for an explicitly selected session.
 
         Reject missing/unauthenticated marker history before creating any
@@ -1424,6 +1426,8 @@ class ProtectedProfileSelection:
         """
         selector = self._selector()
         selected, _, _ = self._read_selection(selector)
+        if expected_selection is not None and selected != expected_selection:
+            raise DataStoreError("Reviewed selection changed; do not open a different profile.")
         with self._activity():
             if selector.load(existing_lock_only=True) != selected:
                 raise DataStoreError("Protected selection changed; inspect it again.")

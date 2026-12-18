@@ -83,6 +83,10 @@ def show_protected_preferences_dialog(
         row=6, column=0, columnspan=2, sticky="w", pady=6,
     )
 
+    ttk.Label(body, text=t("store.settings_hint"), wraplength=480).grid(
+        row=7, column=0, columnspan=2, sticky="w", pady=6,
+    )
+
     saved = False
 
     def save() -> None:
@@ -108,7 +112,7 @@ def show_protected_preferences_dialog(
         dlg.destroy()
 
     buttons = ttk.Frame(body)
-    buttons.grid(row=7, column=0, columnspan=2, pady=10)
+    buttons.grid(row=8, column=0, columnspan=2, pady=10)
     ttk.Button(buttons, text=t("config.save"), command=save).pack(side="left", padx=6)
     ttk.Button(buttons, text=t("config.cancel"), command=dlg.destroy).pack(side="left", padx=6)
     dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
