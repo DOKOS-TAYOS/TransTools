@@ -6,7 +6,7 @@ import gc
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import IntVar, StringVar, Toplevel, filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
 
@@ -17,12 +17,15 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from config import UI_STYLE
+from config.runtime_preferences import get_active_protected_preferences
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from core.exporters import export_to_csv, export_to_excel, export_to_pdf, export_to_png
+from core.protected_readable_export import ReadableFormat
 from frontend.date_widgets import CalendarView, DateEntryAdapter, create_date_entry
 from frontend.error_reporting import operation_error_message
 from frontend.input_widgets import create_combobox
+from frontend.readable_export import run_protected_readable_export
 from frontend.window_utils import (
     TreeColumnSpec,
     apply_tree_column_specs,
@@ -478,7 +481,10 @@ def _build_export_controls(parent, app_service) -> None:
 
     description_label = ttk.Label(
         export_frame,
-        text=t("data.export_desc"),
+        text=t(
+            "data.readable_export_desc" if app_service.uses_protected_storage
+            else "data.export_desc"
+        ),
         wraplength=380,
         justify="left",
     )
@@ -532,6 +538,7 @@ def _build_export_controls(parent, app_service) -> None:
         selected = _selected_format()
         if selected not in {"csv", "xlsx", "pdf", "png"}:
             return
+        status.configure(text="")
         path = filedialog.asksaveasfilename(
             defaultextension=f".{selected}",
             filetypes=[(selected.upper(), f"*.{selected}")],
@@ -547,12 +554,19 @@ def _build_export_controls(parent, app_service) -> None:
                 t("data.export_date_range_invalid"),
             )
             return
-        frames = app_service.to_export_frames(
-            date_from=date_start,
-            date_to=date_end,
-        )
-        profile = app_service.get_profile()
+        if (
+            app_service.uses_protected_storage
+            or get_active_protected_preferences() is not None
+        ):
+            if run_protected_readable_export(
+                parent.winfo_toplevel(), app_service, destination=dest,
+                format=cast(ReadableFormat, selected), date_from=date_start, date_to=date_end,
+            ):
+                status.configure(text=t("data.export_ok"))
+            return
         try:
+            frames = app_service.to_export_frames(date_from=date_start, date_to=date_end)
+            profile = app_service.get_profile()
             if selected == "csv":
                 export_to_csv(frames, dest)
             elif selected == "xlsx":

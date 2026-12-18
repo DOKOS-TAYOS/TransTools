@@ -1149,6 +1149,7 @@ class ProtectedProfileSelection:
             try:
                 if selector.load(existing_lock_only=True) != selected:
                     raise DataStoreError("Protected selection changed; inspect it again.")
+                repository._bind_registry_session(self._root())
                 yield repository
             finally:
                 repository._close_session()

@@ -13,6 +13,7 @@ This project is distributed under the MIT License and uses the following third-p
 | librosa | ISC |
 | soundfile | BSD-3-Clause |
 | openpyxl | MIT |
+| XlsxWriter | BSD-2-Clause (installed distribution metadata; protected XLSX in-memory writer) |
 | python-dotenv | BSD-3-Clause |
 | pillow | HPND / PIL Software License (per Pillow distribution) |
 | reportlab | BSD |
