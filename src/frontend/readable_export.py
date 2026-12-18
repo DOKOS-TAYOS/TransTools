@@ -12,7 +12,7 @@ from i18n import t
 
 
 def run_protected_readable_export(
-    parent: Tk | Toplevel | None, service: AppService, *, destination: Path,
+    parent: Tk | Toplevel, service: AppService, *, destination: Path,
     format: ReadableFormat, date_from: date, date_to: date,
 ) -> bool:
     """Return true only for verified publication; cancellation writes nothing."""

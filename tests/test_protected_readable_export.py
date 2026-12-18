@@ -8,7 +8,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any
+from tkinter import Tk
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -120,12 +121,12 @@ def test_reviewed_export_renders_only_confirmed_file(
                     rows = list(sheet.iter_rows())
                     idx = next(i for i, cell in enumerate(rows[0]) if cell.value == "notes")
                     cells = [row[idx] for row in rows[1:]]
-                    assert {cell.value for cell in cells} == {
+                    assert sorted(str(cell.value) for cell in cells) == sorted([
                         "=1+2", "{=1+2}", "https://example.invalid",
-                    }
+                    ])
                     assert all(cell.data_type == "s" and cell.hyperlink is None for cell in cells)
                     daily = workbook["resumen_diario"]
-                    assert "pitch_mean_hz" not in {cell.value for cell in daily[1]}
+                    assert "pitch_mean_hz" not in [cell.value for cell in daily[1]]
                 finally:
                     workbook.close()
         elif format == "pdf":
@@ -248,9 +249,11 @@ def test_confirm_dialog_negative_default_scope_and_bounded_failure(
         messages: list[str] = []
         answers = iter([False, True])
         destination = tmp_path / "report.csv"
+        parent = cast(Tk, object())  # Tk interaction is mocked; no display is needed.
 
         def ask(_title: str, message: str, **kwargs: Any) -> bool:
             assert kwargs["default"] == readable_export.messagebox.NO
+            assert kwargs["parent"] is parent
             assert str(destination) in message and "NOT be encrypted" in message
             assert "2026-03-02" in message and "2026-03-04" in message
             return next(answers)
@@ -265,12 +268,12 @@ def test_confirm_dialog_negative_default_scope_and_bounded_failure(
         )
         monkeypatch.setattr(protected_readable_export, "_render_readable", fail)
         assert not readable_export.run_protected_readable_export(
-            None, service, destination=destination, format="csv",
+            parent, service, destination=destination, format="csv",
             date_from=_START, date_to=_END,
         )
         assert not messages and not destination.exists()
         assert not readable_export.run_protected_readable_export(
-            None, service, destination=destination, format="csv",
+            parent, service, destination=destination, format="csv",
             date_from=_START, date_to=_END,
         )
         assert len(messages) == 1 and _SECRET not in messages[0] and not destination.exists()
