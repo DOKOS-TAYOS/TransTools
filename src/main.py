@@ -17,14 +17,6 @@ from core.context import get_app_service  # noqa: E402
 from i18n import initialize_i18n, t  # noqa: E402
 from utils import get_logger, setup_logging  # noqa: E402
 
-initialize_and_validate_config()
-initialize_i18n()
-
-setup_logging(
-    log_level=get_env_from_schema("LOG_LEVEL"),
-    log_file=get_env_from_schema("LOG_FILE"),
-    log_console=get_env_from_schema("LOG_CONSOLE"),
-)
 logger = get_logger(__name__)
 
 
@@ -160,6 +152,13 @@ def main() -> None:
 
     Initializes config, i18n, logging, and starts the main menu.
     """
+    initialize_and_validate_config()
+    initialize_i18n()
+    setup_logging(
+        log_level=get_env_from_schema("LOG_LEVEL"),
+        log_file=get_env_from_schema("LOG_FILE"),
+        log_console=get_env_from_schema("LOG_CONSOLE"),
+    )
     log_file = get_env_from_schema("LOG_FILE")
     logger.info("=" * 60)
     logger.info("TransTools starting — v%s", __version__)
