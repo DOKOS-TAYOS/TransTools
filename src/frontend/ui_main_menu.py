@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import BooleanVar, StringVar, Tk, Toplevel, ttk
+from tkinter import BooleanVar, StringVar, Tk, Toplevel, messagebox, ttk
 from typing import Callable, TypedDict
 
 from PIL import Image, ImageTk
 
 from config import UI_STYLE, __version__
 from config.theme import get_surface_palette, prepare_ttk_window
+from frontend.recording_activity import recording_activity_for
 from frontend.ui_dialogs.section_widgets import create_scrollable_content
 from frontend.window_utils import place_window_centered
 from i18n import t
@@ -258,7 +258,7 @@ def create_main_menu(
         "contacts": lambda: contacts_callback(menu),
         "app_info": lambda: app_info_callback(menu),
         "view_data": lambda: view_data_callback(menu),
-        "config": lambda: config_callback(menu),
+        "config": lambda: _run_idle_action(menu, lambda: config_callback(menu)),
         "exit": exit_callback,
     }
 
@@ -349,8 +349,23 @@ def create_main_menu(
     return menu
 
 
+def _warn_recording_busy(menu: Tk) -> None:
+    messagebox.showwarning(t("menu.voice_record"), t("recording.activity_busy"), parent=menu)
+
+
+def _run_idle_action(menu: Tk, action: Callable[[], None]) -> None:
+    with recording_activity_for(menu).exclusive_action() as allowed:
+        if not allowed:
+            _warn_recording_busy(menu)
+            return
+        action()
+
+
 def show_exit_confirmation(parent_menu: Tk) -> None:
-    """Show exit confirmation dialog."""
+    """Show exit confirmation dialog, with a second check on confirmation."""
+    if not recording_activity_for(parent_menu).idle:
+        _warn_recording_busy(parent_menu)
+        return
     exit_dlg = Toplevel(parent_menu)
     prepare_ttk_window(exit_dlg)
     exit_dlg.title(t("menu.exit_title"))
@@ -391,9 +406,8 @@ def show_exit_confirmation(parent_menu: Tk) -> None:
 
 
 def _close_application(menu: Tk) -> None:
-    """Close the application."""
-    menu.destroy()
-    sys.exit()
+    """Close only when idle; let the enclosing session return normally."""
+    _run_idle_action(menu, menu.destroy)
 
 
 def start_main_menu(
@@ -423,6 +437,17 @@ def start_main_menu(
         dashboard_summary_provider=dashboard_summary_provider,
         exit_callback=lambda: show_exit_confirmation(menu),
     )
-    if startup_callback:
-        startup_callback(menu)
-    menu.mainloop()
+    activity = recording_activity_for(menu)
+    try:
+        if startup_callback:
+            startup_callback(menu)
+        menu.mainloop()
+    finally:
+        # Never release the (future) protected lease with an active worker.
+        # Workers never call Tk, so waiting after mainloop exit is safe.
+        activity.shutdown()
+        try:
+            if menu.winfo_exists():
+                menu.destroy()
+        except tk.TclError:
+            pass  # The root may already have been destroyed by normal exit.

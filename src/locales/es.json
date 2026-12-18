@@ -142,6 +142,7 @@
     "recording.saving":  "Guardando audio...",
     "recording.audio_writer_unavailable":  "No se ha podido guardar el audio porque el módulo de escritura no está disponible.",
     "recording.ready":  "Elige qué quieres conservar antes de grabar.",
+    "recording.activity_busy":  "Espera a que termine la grabación o su procesamiento antes de salir, cambiar la configuración o grabar de nuevo.",
     "recording.for_today":  "Si guardas métricas, se añadirán al historial de hoy: {date}.",
     "recording.for_date":  "Registrar para la fecha",
     "recording.save_audio_now":  "Conservar el WAV de esta grabación",
