@@ -3,6 +3,7 @@
 
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ if str(src_dir) not in sys.path:
 from config import __version__, initialize_and_validate_config  # noqa: E402
 from config.env import get_env_from_schema  # noqa: E402
 from core.context import get_app_service  # noqa: E402
+from core.service import AppService  # noqa: E402
 from i18n import initialize_i18n, t  # noqa: E402
 from utils import get_logger, setup_logging  # noqa: E402
 
@@ -147,6 +149,25 @@ def _dashboard_summary_text(app_service: Any) -> str:
     return "\n".join(lines)
 
 
+def _run_main_menu(app_service: AppService, *, config_callback: Callable[[Any], None]) -> None:
+    """Run the menu with a supplied service and explicitly chosen config action."""
+    from frontend import start_main_menu
+
+    start_main_menu(
+        voice_study_callback=lambda menu: _voice_study_callback(menu, app_service),
+        medication_callback=lambda menu: _medication_callback(menu, app_service),
+        other_records_callback=lambda menu: _other_records_callback(menu, app_service),
+        habits_callback=lambda menu: _habits_callback(menu, app_service),
+        companion_callback=lambda menu: _companion_callback(menu, app_service),
+        contacts_callback=lambda menu: _contacts_callback(menu, app_service),
+        app_info_callback=lambda menu: _app_info_callback(menu, app_service),
+        view_data_callback=lambda menu: _view_data_callback(menu, app_service),
+        config_callback=config_callback,
+        dashboard_summary_provider=lambda: _dashboard_summary_text(app_service),
+        startup_callback=lambda menu: _startup_callback(menu, app_service),
+    )
+
+
 def main() -> None:
     """Main entry point for TransTools application.
 
@@ -170,22 +191,8 @@ def main() -> None:
     logger.info("=" * 60)
 
     try:
-        from frontend import start_main_menu
-
         app_service = get_app_service()
-        start_main_menu(
-            voice_study_callback=lambda menu: _voice_study_callback(menu, app_service),
-            medication_callback=lambda menu: _medication_callback(menu, app_service),
-            other_records_callback=lambda menu: _other_records_callback(menu, app_service),
-            habits_callback=lambda menu: _habits_callback(menu, app_service),
-            companion_callback=lambda menu: _companion_callback(menu, app_service),
-            contacts_callback=lambda menu: _contacts_callback(menu, app_service),
-            app_info_callback=lambda menu: _app_info_callback(menu, app_service),
-            view_data_callback=lambda menu: _view_data_callback(menu, app_service),
-            config_callback=_config_callback,
-            dashboard_summary_provider=lambda: _dashboard_summary_text(app_service),
-            startup_callback=lambda menu: _startup_callback(menu, app_service),
-        )
+        _run_main_menu(app_service, config_callback=_config_callback)
         logger.info("TransTools closed")
     except Exception as e:
         logger.critical("Unexpected error: %s", e, exc_info=True)
