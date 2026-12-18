@@ -4,7 +4,9 @@ A dedicated caller-selected registry has opaque UUID slots and one independently
 protected selection record. No absolute source path, plaintext profile data,
 automatic selection of an existing slot, replacement of profile data, deletion
 or fallback.
-All writers must be closed during review and selection.
+All writers must be closed during review. Explicit selector writes and active
+sessions share an outer activity lock; isolated stage APIs remain closed-writer
+operations.
 """
 from __future__ import annotations
 
@@ -12,7 +14,8 @@ import hashlib
 import json
 import os
 import re
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -40,8 +43,10 @@ SLOTS_DIRECTORY = "profiles"
 _STATE_FILE = "profile.ttstate"
 _FORMAT = "active-profile-selection-v1"
 RECOVERY_DIRECTORY = "selector-recovery"
+ACTIVITY_LOCK = "registry-activity.lock"
 _REGISTRY_ENTRIES = {
     SELECTION_FILE, SELECTION_FILE + ".lock", SLOTS_DIRECTORY, RECOVERY_DIRECTORY,
+    ACTIVITY_LOCK,
 }
 _EVIDENCE_NAME = re.compile(r"[0-9a-f]{64}\.ttstate")
 
@@ -161,6 +166,7 @@ class ProtectedProfileSelection:
         except OSError:
             raise DataStoreError("Protected registry could not be inspected.") from None
         _safe_directory(root / SLOTS_DIRECTORY)
+        protected_state_store._check_path(root / ACTIVITY_LOCK)
         evidence = root / RECOVERY_DIRECTORY
         if evidence.exists() or evidence.is_symlink() or evidence.is_junction():
             directory = _safe_directory(evidence)
@@ -178,6 +184,18 @@ class ProtectedProfileSelection:
     def _selector(self) -> ProtectedStateStore:
         return ProtectedStateStore(self._root() / SELECTION_FILE, self._protector)
 
+    @contextmanager
+    def _activity(self) -> Iterator[None]:
+        """Serialize explicit selector writes and active application sessions.
+
+        The non-sensitive coordination file is separate from the historical
+        selector lock. Never delete it, and take this outer lock before any
+        stage or selector lock. All cooperating writers use the same path.
+        """
+        path = self._root() / ACTIVITY_LOCK
+        with protected_state_store._exclusive_lock(path):
+            yield
+
     def inspect_selection(self) -> SelectionCondition:
         """Inspect marker and history evidence only, without creating any files.
 
@@ -193,6 +211,7 @@ class ProtectedProfileSelection:
                 if (
                     selector.path.exists()
                     or (selector.path.parent / RECOVERY_DIRECTORY).exists()
+                    or (selector.path.parent / ACTIVITY_LOCK).exists()
                     or any((selector.path.parent / SLOTS_DIRECTORY).iterdir())
                 ):
                     return SelectionCondition.HISTORY_AMBIGUOUS
@@ -354,29 +373,32 @@ class ProtectedProfileSelection:
             raise DataStoreError("Confirm the reviewed protected profile selection.")
         if not isinstance(plan, ProfileSelectionPlan) or not plan.ready:
             raise DataStoreError("Resolve protected profile review issues before selection.")
-        if self.review_initial(plan.slot_id) != plan:
-            raise DataStoreError("Protected selection plan is stale; inspect again.")
-        selector = self._selector()
-        self._require_initial_absent(selector)
-        state = {
-            "format": _FORMAT,
-            "slot_id": plan.slot_id.hex,
-            "profile_id": plan.profile_id.hex,
-        }
-        # The existing ciphertext-only no-clobber publication arbitrates
-        # concurrent first selectors. The stage and original are never modified.
-        stage = self._stage(plan.slot_id)
-        with stage._locked_verified_snapshot(
-            expected_revision=plan.revision, expected_inventory=plan.inventory
-        ) as snapshot:
-            if snapshot.profile_id != plan.profile_id:
-                raise DataStoreError("Protected stage identity changed; inspect it again.")
-            committed = selector.create(state)
-            if selector.load(existing_lock_only=True) != committed:
-                raise DataStoreError("Selection could not be verified; preserve it for recovery.")
-        self.open_selected()
-        # If publication was ambiguous or the post-check fails, never delete an
-        # existing authenticated selection or choose another slot automatically.
+        with self._activity():
+            if self.review_initial(plan.slot_id) != plan:
+                raise DataStoreError("Protected selection plan is stale; inspect again.")
+            selector = self._selector()
+            self._require_initial_absent(selector)
+            state = {
+                "format": _FORMAT,
+                "slot_id": plan.slot_id.hex,
+                "profile_id": plan.profile_id.hex,
+            }
+            # The existing ciphertext-only no-clobber publication arbitrates
+            # concurrent first selectors. The stage and original are never modified.
+            stage = self._stage(plan.slot_id)
+            with stage._locked_verified_snapshot(
+                expected_revision=plan.revision, expected_inventory=plan.inventory
+            ) as snapshot:
+                if snapshot.profile_id != plan.profile_id:
+                    raise DataStoreError("Protected stage identity changed; inspect it again.")
+                committed = selector.create(state)
+                if selector.load(existing_lock_only=True) != committed:
+                    raise DataStoreError(
+                        "Selection could not be verified; preserve it for recovery."
+                    )
+            self.open_selected()
+            # If publication was ambiguous or the post-check fails, never delete an
+            # existing authenticated selection or choose another slot automatically.
 
     def review_missing_recovery(self, slot_id: UUID) -> MissingSelectionRecoveryPlan:
         """Review one explicit ready target when a selector is absent.
@@ -408,29 +430,30 @@ class ProtectedProfileSelection:
             or not plan.ready
         ):
             raise DataStoreError("Resolve protected profile review issues before recovery.")
-        target = plan.target
-        if self.review_missing_recovery(target.slot_id) != plan:
-            raise DataStoreError("Missing-selection recovery plan is stale; inspect again.")
-        selector = self._selector()
-        stage = self._stage(target.slot_id)
-        with stage._locked_verified_snapshot(
-            expected_revision=target.revision, expected_inventory=target.inventory
-        ) as snapshot:
-            if snapshot.profile_id != target.profile_id:
-                raise DataStoreError("Protected stage identity changed; inspect it again.")
-            self._require_missing_recovery(selector)
-            # Existing ciphertext-only no-clobber creation arbitrates competing
-            # recoveries, even if a marker appears after the absence check.
-            committed = selector.create({
-                "format": _FORMAT,
-                "slot_id": target.slot_id.hex,
-                "profile_id": target.profile_id.hex,
-            })
+        with self._activity():
+            target = plan.target
+            if self.review_missing_recovery(target.slot_id) != plan:
+                raise DataStoreError("Missing-selection recovery plan is stale; inspect again.")
+            selector = self._selector()
+            stage = self._stage(target.slot_id)
+            with stage._locked_verified_snapshot(
+                expected_revision=target.revision, expected_inventory=target.inventory
+            ) as snapshot:
+                if snapshot.profile_id != target.profile_id:
+                    raise DataStoreError("Protected stage identity changed; inspect it again.")
+                self._require_missing_recovery(selector)
+                # Existing ciphertext-only no-clobber creation arbitrates competing
+                # recoveries, even if a marker appears after the absence check.
+                committed = selector.create({
+                    "format": _FORMAT,
+                    "slot_id": target.slot_id.hex,
+                    "profile_id": target.profile_id.hex,
+                })
+                if selector.load(existing_lock_only=True) != committed:
+                    raise DataStoreError("Recovery could not be verified; preserve it for review.")
+            self.open_selected()
             if selector.load(existing_lock_only=True) != committed:
-                raise DataStoreError("Recovery could not be verified; preserve it for review.")
-        self.open_selected()
-        if selector.load(existing_lock_only=True) != committed:
-            raise DataStoreError("Recovered selection changed while opening; inspect it again.")
+                raise DataStoreError("Recovered selection changed while opening; inspect it again.")
 
     @classmethod
     def _malformed_marker(cls, selector: ProtectedStateStore) -> bytes:
@@ -477,53 +500,57 @@ class ProtectedProfileSelection:
             or not plan.ready
         ):
             raise DataStoreError("Resolve protected profile review issues before recovery.")
-        target = plan.target
-        if self.review_corrupt_recovery(target.slot_id) != plan:
-            raise DataStoreError("Damaged selection recovery plan is stale; inspect again.")
-        selector = self._selector()
-        stage = self._stage(target.slot_id)
-        with stage._locked_verified_snapshot(
-            expected_revision=target.revision, expected_inventory=target.inventory
-        ) as snapshot:
-            if snapshot.profile_id != target.profile_id:
-                raise DataStoreError("Protected stage identity changed; inspect it again.")
-            with protected_state_store._exclusive_lock(selector.lock_path, create=False):
-                raw = self._malformed_marker(selector)
-                if len(raw) != plan.marker_size or hashlib.sha256(raw).hexdigest() != (
-                    plan.marker_sha256
-                ):
-                    raise DataStoreError("Damaged selection changed; inspect it again.")
-                committed, data = selector._prepare_create({
-                    "format": _FORMAT,
-                    "slot_id": target.slot_id.hex,
-                    "profile_id": target.profile_id.hex,
-                })
-                directory = self._root() / RECOVERY_DIRECTORY
-                try:
-                    directory.mkdir(mode=0o700, exist_ok=True)
-                    directory = _safe_directory(directory)
-                    evidence = directory / (plan.marker_sha256 + ".ttstate")
-                    # An existing evidence file must match exactly. Never clobber it.
-                    if not evidence.exists() and not evidence.is_symlink():
-                        os.link(selector.path, evidence)
-                    if evidence.is_symlink() or evidence.is_junction() or not evidence.is_file():
-                        raise DataStoreError("Unsafe damaged-selection evidence.")
-                    with evidence.open("rb") as stream:
-                        if stream.read(len(raw) + 1) != raw:
-                            raise DataStoreError("Damaged-selection evidence differs.")
-                except OSError:
-                    raise DataStoreError("Cannot preserve damaged selection.") from None
-                if selector._read() != raw:
-                    raise DataStoreError("Damaged selection changed; inspect again.")
-                # The exact prior bytes are retained independently of the pathname
-                # replacement. Neither evidence nor a possibly committed marker is
-                # deleted after uncertain publication.
-                protected_state_store._write_ciphertext(selector.path, data, create=False)
-                if selector._open(selector._read())[0] != committed:
-                    raise DataStoreError("Recovery could not be verified; preserve for review.")
-        self.open_selected()
-        if selector.load(existing_lock_only=True) != committed:
-            raise DataStoreError("Recovered selection changed while opening; inspect it again.")
+        with self._activity():
+            target = plan.target
+            if self.review_corrupt_recovery(target.slot_id) != plan:
+                raise DataStoreError("Damaged selection recovery plan is stale; inspect again.")
+            selector = self._selector()
+            stage = self._stage(target.slot_id)
+            with stage._locked_verified_snapshot(
+                expected_revision=target.revision, expected_inventory=target.inventory
+            ) as snapshot:
+                if snapshot.profile_id != target.profile_id:
+                    raise DataStoreError("Protected stage identity changed; inspect it again.")
+                with protected_state_store._exclusive_lock(selector.lock_path, create=False):
+                    raw = self._malformed_marker(selector)
+                    if len(raw) != plan.marker_size or hashlib.sha256(raw).hexdigest() != (
+                        plan.marker_sha256
+                    ):
+                        raise DataStoreError("Damaged selection changed; inspect it again.")
+                    committed, data = selector._prepare_create({
+                        "format": _FORMAT,
+                        "slot_id": target.slot_id.hex,
+                        "profile_id": target.profile_id.hex,
+                    })
+                    directory = self._root() / RECOVERY_DIRECTORY
+                    try:
+                        directory.mkdir(mode=0o700, exist_ok=True)
+                        directory = _safe_directory(directory)
+                        evidence = directory / (plan.marker_sha256 + ".ttstate")
+                        # An existing evidence file must match exactly. Never clobber it.
+                        if not evidence.exists() and not evidence.is_symlink():
+                            os.link(selector.path, evidence)
+                        if (
+                            evidence.is_symlink() or evidence.is_junction()
+                            or not evidence.is_file()
+                        ):
+                            raise DataStoreError("Unsafe damaged-selection evidence.")
+                        with evidence.open("rb") as stream:
+                            if stream.read(len(raw) + 1) != raw:
+                                raise DataStoreError("Damaged-selection evidence differs.")
+                    except OSError:
+                        raise DataStoreError("Cannot preserve damaged selection.") from None
+                    if selector._read() != raw:
+                        raise DataStoreError("Damaged selection changed; inspect again.")
+                    # The exact prior bytes are retained independently of the pathname
+                    # replacement. Neither evidence nor a possibly committed marker is
+                    # deleted after uncertain publication.
+                    protected_state_store._write_ciphertext(selector.path, data, create=False)
+                    if selector._open(selector._read())[0] != committed:
+                        raise DataStoreError("Recovery could not be verified; preserve for review.")
+            self.open_selected()
+            if selector.load(existing_lock_only=True) != committed:
+                raise DataStoreError("Recovered selection changed while opening; inspect it again.")
 
     @staticmethod
     def _selection_ids(value: dict[str, object]) -> tuple[UUID, UUID]:
@@ -577,47 +604,51 @@ class ProtectedProfileSelection:
             or not plan.ready
         ):
             raise DataStoreError("Resolve protected profile review issues before switching.")
-        if self.review_reselection(plan.target.slot_id) != plan:
-            raise DataStoreError("Protected switch plan is stale; inspect again.")
-        selector = self._selector()
-        # A consistent opaque-slot lock order prevents A->B/B->A deadlock.
-        # All stage locks precede the distinct selector lock used by save().
-        with ExitStack() as stack:
-            for reviewed in sorted((plan.current, plan.target), key=lambda row: row.slot_id.hex):
-                stage = self._stage(reviewed.slot_id)
-                snapshot = stack.enter_context(
-                    stage._locked_verified_snapshot(
-                        expected_revision=reviewed.revision,
-                        expected_inventory=reviewed.inventory,
+        with self._activity():
+            if self.review_reselection(plan.target.slot_id) != plan:
+                raise DataStoreError("Protected switch plan is stale; inspect again.")
+            selector = self._selector()
+            # A consistent opaque-slot lock order prevents A->B/B->A deadlock.
+            # All stage locks precede the distinct selector lock used by save().
+            with ExitStack() as stack:
+                reviews = sorted((plan.current, plan.target), key=lambda row: row.slot_id.hex)
+                for reviewed in reviews:
+                    stage = self._stage(reviewed.slot_id)
+                    snapshot = stack.enter_context(
+                        stage._locked_verified_snapshot(
+                            expected_revision=reviewed.revision,
+                            expected_inventory=reviewed.inventory,
+                        )
                     )
+                    if snapshot.profile_id != reviewed.profile_id:
+                        raise DataStoreError("Protected stage identity changed; inspect again.")
+                selected, current_slot, current_profile = self._read_selection(selector)
+                if (
+                    selected.profile_id != plan.selector_id
+                    or selected.revision != plan.selector_revision
+                    or current_slot != plan.current.slot_id
+                    or current_profile != plan.current.profile_id
+                ):
+                    raise DataStoreError("Protected selection changed; inspect it again.")
+                committed = selector.save(
+                    {
+                        "format": _FORMAT,
+                        "slot_id": plan.target.slot_id.hex,
+                        "profile_id": plan.target.profile_id.hex,
+                    },
+                    expected_revision=plan.selector_revision,
                 )
-                if snapshot.profile_id != reviewed.profile_id:
-                    raise DataStoreError("Protected stage identity changed; inspect again.")
-            selected, current_slot, current_profile = self._read_selection(selector)
-            if (
-                selected.profile_id != plan.selector_id
-                or selected.revision != plan.selector_revision
-                or current_slot != plan.current.slot_id
-                or current_profile != plan.current.profile_id
-            ):
-                raise DataStoreError("Protected selection changed; inspect it again.")
-            committed = selector.save(
-                {
-                    "format": _FORMAT,
-                    "slot_id": plan.target.slot_id.hex,
-                    "profile_id": plan.target.profile_id.hex,
-                },
-                expected_revision=plan.selector_revision,
-            )
+                if selector.load(existing_lock_only=True) != committed:
+                    raise DataStoreError("Switch could not be verified; preserve it for review.")
+            self.open_selected()
             if selector.load(existing_lock_only=True) != committed:
-                raise DataStoreError("Switch could not be verified; preserve it for review.")
-        self.open_selected()
-        if selector.load(existing_lock_only=True) != committed:
-            raise DataStoreError("Protected selection changed while opening; inspect it again.")
+                raise DataStoreError("Protected selection changed while opening; inspect it again.")
 
     def open_selected(self) -> ProtectedApplicationRepository:
-        """Open only the authenticated selected slot, or fail closed.
+        """Open only the authenticated selected slot with all writers closed.
 
+        For an active application use open_selected_session instead. This
+        isolated API does not acquire a process-lifetime activity lock.
         The marker binds stable stage identity, not its changing state revision.
         Missing/unreadable/invalid selector, key, slot or incomplete stage is
         a recovery condition, including when there are other valid stages.
@@ -641,3 +672,26 @@ class ProtectedProfileSelection:
         ):
             raise DataStoreError("Protected selection or stage changed while opening; retry.")
         return repository
+
+    @contextmanager
+    def open_selected_session(self) -> Iterator[ProtectedApplicationRepository]:
+        """Hold the registry activity lease for an explicitly selected session.
+
+        Reject missing/unauthenticated marker history before creating any
+        coordination file. Recheck the exact selector after obtaining the
+        activity lock; do not silently switch to a different profile.
+        The caller must stop and join every service worker and callback before
+        leaving the context. No legacy fallback or automatic recovery.
+        """
+        selector = self._selector()
+        selected, _, _ = self._read_selection(selector)
+        with self._activity():
+            if selector.load(existing_lock_only=True) != selected:
+                raise DataStoreError("Protected selection changed; inspect it again.")
+            repository = self.open_selected()
+            try:
+                if selector.load(existing_lock_only=True) != selected:
+                    raise DataStoreError("Protected selection changed; inspect it again.")
+                yield repository
+            finally:
+                repository._close_session()

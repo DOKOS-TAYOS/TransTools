@@ -130,8 +130,15 @@ class ProtectedApplicationRepository:
         self._audio = deepcopy(initial.state["audio"])
         self._owner = object()
         self._requires_reopen = False
+        self._session_closed = False
+
+    def _close_session(self) -> None:
+        """Invalidate the adapter after its explicit activity lease ends."""
+        self._session_closed = True
 
     def _open(self) -> tuple[ProtectedSnapshot, dict[str, str]]:
+        if self._session_closed:
+            raise DataStoreError("Protected session is closed.")
         if self._requires_reopen:
             raise DataStoreError("Protected recording must be inspected; reopen the stage.")
         snapshot = self._store.load()
