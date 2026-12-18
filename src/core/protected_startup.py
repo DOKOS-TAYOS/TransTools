@@ -16,6 +16,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from config.protected_preferences import ProtectedPreferencesStore
+from config.runtime_preferences import (
+    get_active_protected_preferences,
+    protected_runtime_preferences,
+)
 from core.protected_profile_selection import ProtectedProfileSelection, SelectionCondition
 from core.protected_repository import ProtectedApplicationRepository
 from utils import DataStoreError
@@ -100,3 +105,45 @@ def run_protected_app_session(
 
         service = AppService(repository=repository, contacts_path=contacts_path)
         run(service)
+
+
+class ProtectedSessionOutcome(StrEnum):
+    """Top-level result only, without an exception, profile or service reference."""
+
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+def run_bounded_protected_app_session(
+    selection: ProtectedProfileSelection,
+    run: Callable[[AppService], None],
+    *,
+    contacts_path: Path,
+    preferences_store: ProtectedPreferencesStore,
+) -> ProtectedSessionOutcome:
+    """Inactive entry boundary for one explicitly selected protected lifetime.
+
+    The exclusive process owner supplies a safe preferences directory, registry,
+    contacts path and synchronous callback. Load one preference snapshot, then
+    hold its runtime/diagnostic scope around the entire authenticated lease.
+    No legacy fallback, new setup, recovery, save or UI creation is implied.
+    On failure return only FAILED, even when scope entry/exit, selection,
+    construction, callback, cleanup, SystemExit or KeyboardInterrupt fails.
+    No exception formatting, logging or implicit Tk error window is attempted.
+
+    The callback must close windows and join its workers before returning or
+    raising. FAILED is a terminal result: do not retry, start another session
+    or pump surviving UI callbacks in this process. It cannot certify successful
+    cleanup, stop an interrupted/hung worker, intercept native/direct output,
+    or protect failures before this function is entered. The eventual launcher
+    must handle the bounded result without emitting private diagnostics.
+    """
+    try:
+        if get_active_protected_preferences() is not None:
+            return ProtectedSessionOutcome.FAILED
+        snapshot = preferences_store.load()
+        with protected_runtime_preferences(snapshot.preferences):
+            run_protected_app_session(selection, run, contacts_path=contacts_path)
+    except BaseException:
+        return ProtectedSessionOutcome.FAILED
+    return ProtectedSessionOutcome.COMPLETED
