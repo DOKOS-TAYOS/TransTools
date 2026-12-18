@@ -121,8 +121,12 @@ No implementation stage by itself establishes legal compliance.
 
 ### Reviewed inactive-profile deletion
 
-The isolated registry now supports separately confirmed, exact-inventory removal of a complete inactive slot while holding the cooperative activity lease. A persistent opaque retirement marker prevents the current registry APIs from reusing or selecting that slot even after partial removal. See [the activity lease contract](protected-registry-activity.md#reviewed-deletion-of-one-complete-inactive-slot) for review, removal and failure limits. Selected-profile deletion, removal of inaccessible or incomplete stages, secure erasure, external backup removal and real UI/installed acceptance are not implemented by this operation.
+The isolated registry now supports separately confirmed, exact-inventory removal of a complete inactive slot while holding the cooperative activity lease. A persistent opaque retirement marker prevents the current registry APIs from reusing or selecting that slot even after partial removal. See [the activity lease contract](protected-registry-activity.md#reviewed-deletion-of-one-complete-inactive-slot) for review, removal and failure limits. Removal of inaccessible or incomplete stages, secure erasure, external backup removal and real UI/installed acceptance are not implemented by this operation. Selected-profile deletion uses its separate reviewed operation below.
 
 ### Reviewed readable report export
 
 The active protected session has an explicit per-file consent path for CSV, XLSX, PDF and PNG reports, distinct from encrypted portable backups. See [the reviewed readable export contract](protected-readable-exports.md). It uses an exact authenticated revision, explicit external absent destination and in-memory rendering, no legacy fallback. Real startup composition and installed acceptance remain pending.
+
+### Reviewed selected-profile deletion and continuation
+
+A complete selected profile, including the last profile, can now be separately reviewed and confirmed for bounded ciphertext/audio removal. The registry retains its authenticated opaque selector and retirement marker; it opens no profile automatically. Observed absent retired slots route to explicit review, remaining evidence blocks startup. A new blank slot can be staged after separate confirmation, or a different existing ready slot reviewed; selection is a distinct confirmed operation. See [the activity lease contract](protected-registry-activity.md#reviewed-deletion-of-the-selected-slot-and-explicit-continuation). No automatic fallback/retry, secure erase or external-copy deletion; the Store startup and administrative UI must still be composed and tested with synthetic installed Windows data.

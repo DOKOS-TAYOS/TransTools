@@ -3,7 +3,8 @@
 A dedicated caller-selected registry has opaque UUID slots and one independently
 protected selection record. No absolute source path or plaintext in the selector,
 automatic selection of an existing slot, replacement of profile data or fallback.
-Deletion is limited to separately reviewed inactive slots.
+Deletion requires a separately reviewed complete slot; deleting the selected
+slot leaves explicit retirement history and no automatically selected profile.
 All writers must be closed during review. Explicit administrative operations and
 active sessions share an outer activity lock; isolated stage APIs remain
 closed-writer operations.
@@ -81,6 +82,8 @@ class SelectionCondition(StrEnum):
     AUTHENTICATION_OR_KEY_FAILURE = "authentication-or-key-failure"
     AUTHENTICATED_INVALID_MARKER = "authenticated-invalid-marker"
     AUTHENTICATED_MARKER = "authenticated-marker"
+    RETIRED_SELECTION_ABSENT = "retired-selection-slot-absent"
+    RETIRED_SELECTION_REMAINS = "retired-selection-slot-remains"
     UNAVAILABLE = "unavailable-or-unsafe"
 
 
@@ -173,6 +176,51 @@ class InactiveDeletionPlan:
 
 
 @dataclass(frozen=True)
+class SelectedDeletionPlan:
+    """Exact review of the selected complete slot, not a profile switch."""
+
+    registry_root: Path = field(repr=False)
+    selector_id: UUID
+    selector_revision: str
+    target: ProfileSelectionPlan
+    entries: tuple[DeletionEntry, ...] = field(repr=False)
+
+    @property
+    def ready(self) -> bool:
+        return self.target.ready
+
+
+@dataclass(frozen=True)
+class RetiredSelectionEvidence:
+    """Authenticated former selection plus observed marker and absent slot.
+
+    This is not authenticated evidence of successful destruction.
+    """
+
+    registry_root: Path = field(repr=False)
+    selector_id: UUID
+    selector_revision: str
+    slot_id: UUID
+    profile_id: UUID
+    marker_identity: tuple[int, int, int] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class AfterRetirementPlan:
+    """Review of a different complete slot after the former selection was retired."""
+
+    former: RetiredSelectionEvidence
+    target: ProfileSelectionPlan
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.target.ready and self.target.slot_id != self.former.slot_id
+            and self.target.profile_id != self.former.profile_id
+        )
+
+
+@dataclass(frozen=True)
 class MissingSelectionRecoveryPlan:
     """Explicit target review after loss of a previously attempted selector."""
 
@@ -225,6 +273,25 @@ def _require_retired_marker(path: Path) -> None:
         or getattr(info, "st_file_attributes", 0) & 0x400
     ):
         raise DataStoreError("Unsafe retired-slot evidence; inspect registry.")
+
+
+def _retired_marker_identity(root: Path, slot_id: UUID) -> tuple[int, int, int] | None:
+    marker = root / RETIRED_DIRECTORY / (slot_id.hex + ".retired")
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    _require_retired_marker(marker)
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def _slot_absent(root: Path, slot_id: UUID) -> bool:
+    # lstat also detects dangling links, junctions and unexpected regular files.
+    try:
+        (root / SLOTS_DIRECTORY / slot_id.hex).lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _safe_retirement_directory(path: Path) -> Path:
@@ -333,9 +400,13 @@ class ProtectedProfileSelection:
                     return SelectionCondition.AUTHENTICATION_OR_KEY_FAILURE
                 try:
                     value = protected_state_store._deserialize(plain)
-                    self._selection_ids(value)
+                    slot_id, _ = self._selection_ids(value)
                 except DataStoreError:
                     return SelectionCondition.AUTHENTICATED_INVALID_MARKER
+                if _retired_marker_identity(selector.path.parent, slot_id) is not None:
+                    if _slot_absent(selector.path.parent, slot_id):
+                        return SelectionCondition.RETIRED_SELECTION_ABSENT
+                    return SelectionCondition.RETIRED_SELECTION_REMAINS
                 return SelectionCondition.AUTHENTICATED_MARKER
         except (DataStoreError, OSError):
             return SelectionCondition.UNAVAILABLE
@@ -1100,6 +1171,217 @@ class ProtectedProfileSelection:
             if isinstance(exc, DataStoreError):
                 raise
             raise DataStoreError("Protected deletion could not be completed.") from None
+
+    def review_selected_deletion(self) -> SelectedDeletionPlan:
+        """Review the exact selected complete slot, with all writers closed."""
+        try:
+            root = self._root()
+            selected, current = self._review_current_selection()
+            store = self._stage(current.slot_id)
+            entries = review_deletion_entries(store, current.inventory)
+            plan = SelectedDeletionPlan(
+                root, selected.profile_id, selected.revision, current, entries,
+            )
+            if (
+                not plan.ready or self._review_current_selection() != (selected, current)
+                or self._root() != root
+            ):
+                raise DataStoreError("Protected selected deletion review is stale.")
+            return plan
+        except OSError:
+            raise DataStoreError(
+                "Protected selected deletion review could not be completed."
+            ) from None
+
+    def delete_selected_slot(self, plan: SelectedDeletionPlan, *, confirmed: bool) -> None:
+        """Retire and remove the selected slot without selecting or creating another.
+
+        Preserve the authenticated selector (only opaque identities) and its
+        history. After retirement, opening this registry fails closed even when
+        another ready profile exists. A partial removal blocks re-entry.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm deletion of the reviewed selected profile.")
+        if (
+            type(plan) is not SelectedDeletionPlan
+            or type(plan.target) is not ProfileSelectionPlan or not plan.ready
+        ):
+            raise DataStoreError("Review the selected complete profile before deletion.")
+        retirement_attempted = False
+        try:
+            if self._root() != plan.registry_root:
+                raise DataStoreError("Protected deletion registry differs; inspect it again.")
+            selector = self._selector()
+            selected, slot_id, profile_id = self._read_selection(selector)
+            if (
+                selected.profile_id != plan.selector_id
+                or selected.revision != plan.selector_revision
+                or slot_id != plan.target.slot_id or profile_id != plan.target.profile_id
+            ):
+                raise DataStoreError("Protected selected deletion plan is stale; inspect again.")
+            with self._activity():
+                reviewed = self.review_selected_deletion()
+                if reviewed != plan:
+                    raise DataStoreError(
+                        "Protected selected deletion plan is stale; inspect again."
+                    )
+                store = self._stage(slot_id)
+                with store._locked_verified_snapshot(
+                    expected_revision=reviewed.target.revision,
+                    expected_inventory=reviewed.target.inventory,
+                ) as snapshot:
+                    if (
+                        snapshot.profile_id != profile_id
+                        or selector.load(existing_lock_only=True) != selected
+                        or self._root() != reviewed.registry_root
+                        or review_deletion_entries(store, reviewed.target.inventory)
+                        != reviewed.entries
+                    ):
+                        raise DataStoreError("Protected selected deletion plan is stale.")
+                    retirement_attempted = True
+                    marker = self._publish_retirement(reviewed.registry_root, slot_id)
+                    remove_reviewed_payload(store, reviewed.entries)
+                finish_reviewed_deletion(store, reviewed.entries)
+                _require_retired_marker(marker)
+                former, evidence = self._retired_selection()
+                if (
+                    former != selected or evidence.slot_id != slot_id
+                    or evidence.profile_id != profile_id
+                ):
+                    raise DataStoreError("Protected selected deletion could not be verified.")
+        except (OSError, DataStoreError) as exc:
+            if retirement_attempted:
+                raise DataStoreError(
+                    "Selected deletion incomplete or uncertain; preserve retired-slot evidence."
+                ) from None
+            if isinstance(exc, DataStoreError):
+                raise
+            raise DataStoreError("Protected selected deletion could not be completed.") from None
+
+    def _retired_selection(self) -> tuple[ProtectedSnapshot, RetiredSelectionEvidence]:
+        """Require authenticated former selector, safe marker and absent former slot."""
+        root = self._root()
+        selector = self._selector()
+        selected, slot_id, profile_id = self._read_selection(selector)
+        identity = _retired_marker_identity(root, slot_id)
+        if identity is None or not _slot_absent(root, slot_id):
+            raise DataStoreError("Selected retirement is absent or uncertain; preserve evidence.")
+        if (
+            self._root() != root or selector.load(existing_lock_only=True) != selected
+            or _retired_marker_identity(root, slot_id) != identity
+            or not _slot_absent(root, slot_id)
+        ):
+            raise DataStoreError("Selected retirement history changed; review again.")
+        return selected, RetiredSelectionEvidence(
+            root, selected.profile_id, selected.revision, slot_id, profile_id, identity,
+        )
+
+    def review_retired_selection(self) -> RetiredSelectionEvidence:
+        """Read-only observation of a retired selection with no remaining slot."""
+        try:
+            return self._retired_selection()[1]
+        except OSError:
+            raise DataStoreError("Selected retirement could not be inspected.") from None
+
+    def stage_fresh_after_retirement(
+        self, former: RetiredSelectionEvidence, slot_id: UUID, *, confirmed: bool,
+    ) -> ProfileSelectionPlan:
+        """Deliberately stage a blank new slot; the former selector stays unchanged."""
+        if confirmed is not True:
+            raise DataStoreError("Confirm creation after selected profile retirement.")
+        if type(former) is not RetiredSelectionEvidence:
+            raise DataStoreError("Review the retired selection before creating a profile.")
+        try:
+            if self.review_retired_selection() != former:
+                raise DataStoreError("Selected retirement history changed; review again.")
+            with self._activity():
+                if self.review_retired_selection() != former:
+                    raise DataStoreError("Selected retirement history changed; review again.")
+                target = self._restore_target(slot_id)
+                staged = stage_fresh_profile(target, self._protector)
+                reviewed = self.review_after_retirement(slot_id)
+                if (
+                    reviewed.former != former or not reviewed.ready
+                    or reviewed.target.profile_id != staged.profile_id
+                    or reviewed.target.revision != staged.revision
+                ):
+                    raise DataStoreError("Fresh protected stage differs; preserve it for review.")
+                return reviewed.target
+        except OSError:
+            raise DataStoreError(
+                "Fresh protected stage uncertain; preserve it for review."
+            ) from None
+
+    def review_after_retirement(self, slot_id: UUID) -> AfterRetirementPlan:
+        """Review a different ready slot after explicit retirement, never select it."""
+        try:
+            selected, former = self._retired_selection()
+            if not isinstance(slot_id, UUID) or slot_id == former.slot_id:
+                raise DataStoreError("Choose a different protected slot after retirement.")
+            store = self._stage(slot_id)
+            protected_state_store._check_path(store.lock_path)
+            if not store.lock_path.is_file():
+                raise DataStoreError("Protected target slot lock is missing; review recovery.")
+            target = self._review_stage(slot_id)
+            plan = AfterRetirementPlan(former, target)
+            if not plan.ready or self._retired_selection() != (selected, former):
+                raise DataStoreError("Protected post-retirement review is stale or not ready.")
+            return plan
+        except OSError:
+            raise DataStoreError(
+                "Protected post-retirement review could not be completed."
+            ) from None
+
+    def select_after_retirement(self, plan: AfterRetirementPlan, *, confirmed: bool) -> None:
+        """CAS-select only the reviewed target after absent retired selection.
+
+        The original retirement marker stays. No fallback or automatic retry.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm selection after the reviewed retirement.")
+        if (
+            type(plan) is not AfterRetirementPlan
+            or type(plan.former) is not RetiredSelectionEvidence
+            or type(plan.target) is not ProfileSelectionPlan or not plan.ready
+        ):
+            raise DataStoreError("Review the replacement profile before selection.")
+        try:
+            if self.review_retired_selection() != plan.former:
+                raise DataStoreError("Selected retirement history changed; review again.")
+            with self._activity():
+                if self.review_after_retirement(plan.target.slot_id) != plan:
+                    raise DataStoreError("Protected post-retirement selection plan is stale.")
+                stage = self._stage(plan.target.slot_id)
+                selector = self._selector()
+                with stage._locked_verified_snapshot(
+                    expected_revision=plan.target.revision,
+                    expected_inventory=plan.target.inventory,
+                ) as snapshot:
+                    selected, former = self._retired_selection()
+                    if former != plan.former or snapshot.profile_id != plan.target.profile_id:
+                        raise DataStoreError("Protected post-retirement selection plan is stale.")
+                    committed = selector.save(
+                        {
+                            "format": _FORMAT,
+                            "slot_id": plan.target.slot_id.hex,
+                            "profile_id": plan.target.profile_id.hex,
+                        },
+                        expected_revision=selected.revision,
+                    )
+                    if selector.load(existing_lock_only=True) != committed:
+                        raise DataStoreError("Selection could not be verified; preserve evidence.")
+                self.open_selected()
+                if (
+                    selector.load(existing_lock_only=True) != committed
+                    or _retired_marker_identity(former.registry_root, former.slot_id)
+                    != former.marker_identity
+                    or not _slot_absent(former.registry_root, former.slot_id)
+                ):
+                    raise DataStoreError("Selection could not be verified; preserve evidence.")
+        except OSError:
+            raise DataStoreError(
+                "Post-retirement selection uncertain; preserve evidence."
+            ) from None
 
     def open_selected(self) -> ProtectedApplicationRepository:
         """Open only the authenticated selected slot with all writers closed.

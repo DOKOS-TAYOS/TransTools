@@ -36,6 +36,7 @@ class ProtectedStartupRoute(StrEnum):
     REVIEW_NEW_SETUP = "review-new-setup"
     REVIEW_MISSING_SELECTION = "review-missing-selection"
     REVIEW_STRUCTURAL_DAMAGE = "review-structural-damage"
+    REVIEW_RETIRED_SELECTION = "review-retired-selection"
     SELECTED_STAGE_UNAVAILABLE = "selected-stage-unavailable"
     BLOCKED = "blocked"
 
@@ -57,6 +58,7 @@ _REVIEW_ROUTES = {
     SelectionCondition.EMPTY_WITHOUT_HISTORY_EVIDENCE: ProtectedStartupRoute.REVIEW_NEW_SETUP,
     SelectionCondition.MISSING_WITH_LOCK: ProtectedStartupRoute.REVIEW_MISSING_SELECTION,
     SelectionCondition.STRUCTURAL_DAMAGE: ProtectedStartupRoute.REVIEW_STRUCTURAL_DAMAGE,
+    SelectionCondition.RETIRED_SELECTION_ABSENT: ProtectedStartupRoute.REVIEW_RETIRED_SELECTION,
 }
 
 
