@@ -339,7 +339,7 @@ def test_protected_app_runner_rejects_empty_registry_before_service(
     assert _bytes(root) == before
 
 
-class _UnformattableFailure(RuntimeError):
+class _UnformattableError(RuntimeError):
     def __str__(self) -> str:
         raise AssertionError("The protected entry must not format this exception.")
 
@@ -368,7 +368,7 @@ def test_bounded_entry_wraps_lease_and_all_exits(
     def observed_session() -> Iterator[ProtectedApplicationRepository]:
         seen.append(("open", get_active_protected_preferences()))
         if failure == "open":
-            raise _UnformattableFailure()
+            raise _UnformattableError()
         try:
             with original_session() as repository:
                 repositories.append(repository)
@@ -376,25 +376,25 @@ def test_bounded_entry_wraps_lease_and_all_exits(
         finally:
             seen.append(("release", get_active_protected_preferences()))
         if failure == "release":
-            raise _UnformattableFailure()
+            raise _UnformattableError()
 
     @contextmanager
     def broken_scope(prefs: ProtectedPreferences) -> Iterator[None]:
         with protected_runtime_preferences(prefs):
             yield
         seen.append(("scope-exit", get_active_protected_preferences()))
-        raise _UnformattableFailure()
+        raise _UnformattableError()
 
     def construct(*_args: object, **_kwargs: object) -> AppService:
         seen.append(("construct", get_active_protected_preferences()))
-        raise _UnformattableFailure()
+        raise _UnformattableError()
 
     def run(service: AppService) -> None:
         seen.append(("callback", get_active_protected_preferences()))
         assert service.contacts_path == contacts
         assert service.needs_onboarding()
         if failure == "callback":
-            raise _UnformattableFailure()
+            raise _UnformattableError()
         if failure == "interrupt":
             raise KeyboardInterrupt("synthetic private interruption")
         if failure == "exit":
@@ -445,7 +445,7 @@ def test_bounded_entry_refuses_before_registry_open(
         store.path.write_text("synthetic-invalid-preferences", encoding="utf-8")
     if failure == "theme":
         def fail_refresh() -> None:
-            raise _UnformattableFailure()
+            raise _UnformattableError()
 
         monkeypatch.setattr(theme, "refresh_theme", fail_refresh)
     before = _bytes(root)
