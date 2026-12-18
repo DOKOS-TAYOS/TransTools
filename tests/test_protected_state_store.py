@@ -2258,6 +2258,9 @@ def test_protected_startup_routes_never_open_without_authenticated_marker(
 def test_protected_startup_opens_exact_ready_profile_without_initializing_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Sparse legacy fixtures get default timestamps on each normalization.
+    # Hold the clock constant so equality does not depend on runner speed.
+    monkeypatch.setattr("core.repository.utc_now_iso", lambda: "2026-01-01T00:00:00Z")
     root, source, first, _, protector, expected = _reselection_fixture(tmp_path)
     selection = ProtectedProfileSelection(root, protector)
 
@@ -2271,7 +2274,9 @@ def test_protected_startup_opens_exact_ready_profile_without_initializing_servic
     assert result.condition is SelectionCondition.AUTHENTICATED_MARKER
     assert result.repository is not None
     assert result.repository.load() == selection.open_selected().load()
-    assert selection._stage(first).load().state["migration_complete"] is True
+    selected_stage = selection._stage(first).load()
+    assert result.repository._profile_id == selected_stage.profile_id
+    assert selected_stage.state["migration_complete"] is True
     assert "repository=" not in repr(result)
     assert _registry_bytes(root) == before
     _assert_source(source, expected)
