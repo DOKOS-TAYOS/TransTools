@@ -122,3 +122,7 @@ No implementation stage by itself establishes legal compliance.
 ### Reviewed inactive-profile deletion
 
 The isolated registry now supports separately confirmed, exact-inventory removal of a complete inactive slot while holding the cooperative activity lease. A persistent opaque retirement marker prevents the current registry APIs from reusing or selecting that slot even after partial removal. See [the activity lease contract](protected-registry-activity.md#reviewed-deletion-of-one-complete-inactive-slot) for review, removal and failure limits. Selected-profile deletion, removal of inaccessible or incomplete stages, secure erasure, external backup removal and real UI/installed acceptance are not implemented by this operation.
+
+### Reviewed readable report export
+
+The active protected session has an explicit per-file consent path for CSV, XLSX, PDF and PNG reports, distinct from encrypted portable backups. See [the reviewed readable export contract](protected-readable-exports.md). It uses an exact authenticated revision, explicit external absent destination and in-memory rendering, no legacy fallback. Real startup composition and installed acceptance remain pending.

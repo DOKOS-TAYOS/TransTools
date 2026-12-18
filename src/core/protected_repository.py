@@ -11,6 +11,7 @@ import struct
 import wave
 from copy import deepcopy
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -131,6 +132,20 @@ class ProtectedApplicationRepository:
         self._owner = object()
         self._requires_reopen = False
         self._session_closed = False
+        self._session_registry: Path | None = None
+
+    def _bind_registry_session(self, root: Path) -> None:
+        """Only the registry's active-session entry supplies the whole registry root."""
+        if self._session_closed or self._session_registry is not None:
+            raise DataStoreError("Protected session cannot be rebound.")
+        self._session_registry = root
+
+    def _readable_export_session(self) -> tuple[Path, str]:
+        """Authenticate the current revision; isolated stages cannot export this way."""
+        if self._session_registry is None:
+            raise DataStoreError("Readable export requires an active protected registry session.")
+        snapshot, _ = self._open()
+        return self._session_registry, snapshot.revision
 
     def _close_session(self) -> None:
         """Invalidate the adapter after its explicit activity lease ends."""

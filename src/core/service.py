@@ -1384,7 +1384,15 @@ class AppService:
         Returns:
             Dictionary of sheet name to DataFrame.
         """
-        state = self.repository.load()
+        return self._export_frames_from_state(self.repository.load(), date_from, date_to)
+
+    def _export_frames_from_state(
+        self,
+        state: dict[str, Any],
+        date_from: date | None,
+        date_to: date | None,
+    ) -> dict[str, pd.DataFrame]:
+        """Derive all report frames from one caller-supplied authenticated snapshot."""
         snapshot = self._build_state_snapshot(state)
 
         def _in_range(day_key: str) -> bool:
