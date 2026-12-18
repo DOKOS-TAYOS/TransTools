@@ -5,6 +5,7 @@ from __future__ import annotations
 from tkinter import Tk, Toplevel, ttk
 
 from config import UI_STYLE, __version__
+from config.runtime_preferences import get_active_protected_preferences
 from config.theme import get_surface_palette, prepare_ttk_window
 from frontend.ui_dialogs.section_widgets import (
     create_collapsible_section,
@@ -38,7 +39,11 @@ def show_app_info_dialog(parent: Tk | Toplevel) -> None:
     create_collapsible_section(
         inner_frame,
         t("appinfo.section_privacy"),
-        t("appinfo.privacy"),
+        t(
+            "appinfo.privacy.protected"
+            if get_active_protected_preferences() is not None
+            else "appinfo.privacy"
+        ),
         wraplength=wraplength,
         initially_expanded=True,
     ).pack(fill="x", padx=pad, pady=(pad, 0))
