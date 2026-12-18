@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import wave
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -19,8 +21,10 @@ from config.runtime_preferences import (
     get_active_protected_preferences,
     protected_runtime_preferences,
 )
-from core import protected_startup, protected_state_store
+from core import protected_profile_selection, protected_startup, protected_state_store
 from core.legacy_profile_migration import stage_fresh_profile
+from core.protected_backup import read_portable_archive
+from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_profile_selection import (
     ACTIVITY_LOCK,
     SELECTION_FILE,
@@ -475,3 +479,145 @@ def test_bounded_entry_refuses_before_registry_open(
     assert _bytes(root) == before
     if failure == "preferences":
         assert store.path.read_text(encoding="utf-8") == "synthetic-invalid-preferences"
+
+
+_BACKUP_PASSWORD = "synthetic-only-backup-password"
+
+
+def test_selected_backup_roundtrip_owns_activity_and_stage_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "registry"
+    registry, slot, protector = _registry(root)
+    peer = ProtectedProfileSelection(root, protector)
+    destination = tmp_path / "synthetic.ttbackup"
+    audio = BytesIO()
+    with wave.open(audio, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(8000)
+        stream.writeframes(b"\x00\x00\x01\x00" * 250)
+    with registry.open_selected_session() as repository:
+        state = repository.load()
+        state["profile"]["first_name"] = "synthetic-backup-only"
+        repository.save(state)
+        repository.append_recording(audio.getvalue())
+    store = registry._stage(slot)
+    expected = snapshot_completed_stage(store)
+    before = _bytes(root)
+    plan = registry.review_selected_backup(destination)
+    assert _bytes(root) == before and not destination.exists()
+    assert str(destination) not in repr(plan)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+    publish = protected_profile_selection._publish_backup_envelope
+    observed: list[bool] = []
+
+    def checked_publish(path: Path, envelope: bytes) -> Path:
+        with pytest.raises(DataStoreError, match="locked"):
+            with peer.open_selected_session():
+                pytest.fail("Backup must hold registry activity through publication.")
+        with pytest.raises(DataStoreError, match="locked"):
+            store.load()
+        observed.append(True)
+        return publish(path, envelope)
+
+    monkeypatch.setattr(protected_profile_selection, "_publish_backup_envelope", checked_publish)
+    assert registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True) == destination
+    assert observed == [True]
+    assert read_portable_archive(destination, _BACKUP_PASSWORD) == expected
+    assert b"synthetic-backup-only" not in destination.read_bytes()
+    assert {path.name for path in tmp_path.iterdir()} == {"registry", "synthetic.ttbackup"}
+    assert _bytes(root) == before
+    with peer.open_selected_session() as repository:
+        assert repository.load()["profile"]["first_name"] == "synthetic-backup-only"
+
+
+def test_selected_backup_refuses_cancel_busy_short_password_and_stale_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    destination = tmp_path / "backup.ttbackup"
+    plan = registry.review_selected_backup(destination)
+    before = _bytes(registry.root)
+    with pytest.raises(DataStoreError, match="Confirm"):
+        registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=False)
+    with pytest.raises(DataStoreError, match="password"):
+        registry.backup_selected(plan, "short", confirmed=True)
+    assert not destination.exists() and _bytes(registry.root) == before
+    peer = ProtectedProfileSelection(registry.root, protector)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+    with peer.open_selected_session() as repository:
+        with pytest.raises(DataStoreError, match="locked"):
+            registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True)
+        state = repository.load()
+        state["profile"]["first_name"] = "synthetic-new-revision"
+        repository.save(state)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert not destination.exists()
+
+
+def test_selected_backup_refuses_changed_selection_and_occupied_destination(
+    tmp_path: Path,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    target = uuid4()
+    stage_fresh_profile(registry.root / SLOTS_DIRECTORY / target.hex, protector)
+    destination = tmp_path / "backup.ttbackup"
+    plan = registry.review_selected_backup(destination)
+    destination.write_bytes(b"synthetic competing archive")
+    with pytest.raises(DataStoreError, match="exists"):
+        registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert destination.read_bytes() == b"synthetic competing archive"
+    destination.unlink()
+    registry.reselect(registry.review_reselection(target), confirmed=True)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert not destination.exists()
+
+
+def test_selected_backup_refuses_changes_after_encryption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, slot, _ = _registry(tmp_path / "registry")
+    destination = tmp_path / "backup.ttbackup"
+    plan = registry.review_selected_backup(destination)
+    prepare = protected_profile_selection._prepare_backup_envelope
+
+    def change_after_prepare(
+        store: protected_state_store.ProtectedStateStore, password: str, *,
+        expected_revision: str | None = None,
+    ) -> bytes:
+        envelope = prepare(store, password, expected_revision=expected_revision)
+        # Simulate a closed-stage writer which bypasses the outer activity API.
+        original = store.load()
+        store.save(original.state, expected_revision=original.revision)
+        return envelope
+
+    monkeypatch.setattr(
+        protected_profile_selection, "_prepare_backup_envelope", change_after_prepare,
+    )
+    with pytest.raises(DataStoreError, match="changed"):
+        registry.backup_selected(plan, _BACKUP_PASSWORD, confirmed=True)
+    assert not destination.exists()
+    assert registry._stage(slot).load().revision != plan.stage.revision
+    with registry.open_selected_session():
+        pass
+
+
+def test_backup_review_refuses_internal_unsafe_and_missing_history_paths(tmp_path: Path) -> None:
+    registry, slot, _ = _registry(tmp_path / "registry")
+    for path in (
+        Path("relative.ttbackup"),
+        tmp_path / "wrong.extension",
+        registry.root / "inside.ttbackup",
+        registry.root / SLOTS_DIRECTORY / "inside.ttbackup",
+    ):
+        with pytest.raises(DataStoreError):
+            registry.review_selected_backup(path)
+    stage = registry._stage(slot)
+    stage.lock_path.unlink()
+    before = _bytes(registry.root)
+    with pytest.raises(DataStoreError, match="lock is missing"):
+        registry.review_selected_backup(tmp_path / "external.ttbackup")
+    assert not stage.lock_path.exists() and _bytes(registry.root) == before

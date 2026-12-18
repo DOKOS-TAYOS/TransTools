@@ -16,7 +16,7 @@ import os
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from uuid import UUID
@@ -24,7 +24,11 @@ from uuid import UUID
 from core import protected_state_store
 from core.active_profile_crypto import open_profile_data
 from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX, stage_fresh_profile
-from core.protected_profile_backup import snapshot_completed_stage
+from core.protected_profile_backup import (
+    _prepare_backup_envelope,
+    _publish_backup_envelope,
+    snapshot_completed_stage,
+)
 from core.protected_repository import (
     ProtectedApplicationRepository,
     validate_application_documents,
@@ -98,6 +102,16 @@ class ProfileReselectionPlan:
             and self.current.slot_id != self.target.slot_id
             and self.current.profile_id != self.target.profile_id
         )
+
+
+@dataclass(frozen=True)
+class SelectedBackupPlan:
+    """Review of a healthy selected stage and one absent external destination."""
+
+    selector_id: UUID
+    selector_revision: str
+    stage: ProfileSelectionPlan
+    destination: Path = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -643,6 +657,99 @@ class ProtectedProfileSelection:
             self.open_selected()
             if selector.load(existing_lock_only=True) != committed:
                 raise DataStoreError("Protected selection changed while opening; inspect it again.")
+
+    def _backup_destination(self, destination: Path) -> Path:
+        """Require a new explicit archive outside the whole dedicated registry."""
+        if (
+            not isinstance(destination, Path) or not destination.is_absolute()
+            or ".." in destination.parts or destination.suffix.lower() != ".ttbackup"
+            or ":" in destination.name or destination.is_reserved()
+            or destination.name.endswith((" ", "."))
+        ):
+            raise DataStoreError("Choose an absolute external .ttbackup file.")
+        for parent in destination.parents:
+            _safe_directory(parent)
+        canonical = destination.parent.resolve(strict=True) / destination.name
+        if canonical.is_relative_to(self._root()):
+            raise DataStoreError("Backup destination must be outside the protected registry.")
+        protected_state_store._check_path(canonical)
+        if canonical.exists():
+            raise DataStoreError("Backup destination already exists.")
+        return canonical
+
+    def review_selected_backup(self, destination: Path) -> SelectedBackupPlan:
+        """Read-only review with all writers closed; never hold a lease over consent."""
+        try:
+            destination = self._backup_destination(destination)
+            selector = self._selector()
+            selected, slot_id, profile_id = self._read_selection(selector)
+            stage = self._stage(slot_id)
+            protected_state_store._check_path(stage.lock_path)
+            if not stage.lock_path.is_file():
+                raise DataStoreError("Selected protected profile lock is missing; review recovery.")
+            reviewed = self._review_stage(slot_id)
+            if reviewed.profile_id != profile_id or not reviewed.ready:
+                raise DataStoreError("Selected protected stage is not ready for backup.")
+            if selector.load(existing_lock_only=True) != selected:
+                raise DataStoreError("Protected selection changed; inspect it again.")
+            if self._backup_destination(destination) != destination:
+                raise DataStoreError("Backup destination changed; inspect it again.")
+            return SelectedBackupPlan(
+                selected.profile_id, selected.revision, reviewed, destination,
+            )
+        except OSError:
+            raise DataStoreError("Protected backup review could not be completed.") from None
+
+    def backup_selected(
+        self, plan: SelectedBackupPlan, password: str, *, confirmed: bool,
+    ) -> Path:
+        """Publish only the reviewed version; active sessions and switches exclude it.
+
+        Capture and encrypt the exact planned revision, then hold the stage
+        lock across final review and no-clobber publication. Never alter the
+        selector, source profile or inventory. Treat uncertain publication as
+        review, not permission to remove the destination or automatically retry.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed encrypted backup.")
+        if (
+            type(plan) is not SelectedBackupPlan
+            or type(plan.stage) is not ProfileSelectionPlan or not plan.stage.ready
+        ):
+            raise DataStoreError("Review the selected protected backup first.")
+        if type(password) is not str or not 12 <= len(password) <= 1024:
+            raise DataStoreError("Choose a backup password with 12 to 1024 characters.")
+        try:
+            selector = self._selector()
+            selected, slot_id, profile_id = self._read_selection(selector)
+            if (
+                selected.profile_id != plan.selector_id
+                or selected.revision != plan.selector_revision
+                or slot_id != plan.stage.slot_id or profile_id != plan.stage.profile_id
+            ):
+                raise DataStoreError("Protected backup plan is stale; inspect again.")
+            with self._activity():
+                if self.review_selected_backup(plan.destination) != plan:
+                    raise DataStoreError("Protected backup plan is stale; inspect again.")
+                stage = self._stage(plan.stage.slot_id)
+                envelope = _prepare_backup_envelope(
+                    stage, password, expected_revision=plan.stage.revision,
+                )
+                with stage._locked_verified_snapshot(
+                    expected_revision=plan.stage.revision,
+                    expected_inventory=plan.stage.inventory,
+                ) as snapshot:
+                    if (
+                        snapshot.profile_id != plan.stage.profile_id
+                        or selector.load(existing_lock_only=True) != selected
+                    ):
+                        raise DataStoreError("Protected backup plan is stale; inspect again.")
+                    destination = self._backup_destination(plan.destination)
+                    if destination != plan.destination:
+                        raise DataStoreError("Backup destination changed; inspect it again.")
+                    return _publish_backup_envelope(destination, envelope)
+        except OSError:
+            raise DataStoreError("Protected backup could not be published.") from None
 
     def open_selected(self) -> ProtectedApplicationRepository:
         """Open only the authenticated selected slot with all writers closed.
