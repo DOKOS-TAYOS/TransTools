@@ -7,7 +7,6 @@ from collections.abc import Callable
 from datetime import date, datetime
 from io import BytesIO
 from tkinter import BooleanVar, StringVar, Toplevel, messagebox, ttk
-from typing import Any
 
 from audio import analyze_audio, record_audio
 from config import UI_STYLE, get_audio_dir
