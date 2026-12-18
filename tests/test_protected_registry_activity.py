@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,9 +27,11 @@ from config.runtime_preferences import (
 from core import protected_profile_selection, protected_startup, protected_state_store
 from core.legacy_profile_migration import stage_fresh_profile
 from core.protected_backup import make_archive, make_portable_archive, read_portable_archive
+from core.protected_deletion import DeletionEntry
 from core.protected_profile_backup import snapshot_completed_stage
 from core.protected_profile_selection import (
     ACTIVITY_LOCK,
+    RETIRED_DIRECTORY,
     SELECTION_FILE,
     SLOTS_DIRECTORY,
     ProtectedProfileSelection,
@@ -834,3 +837,232 @@ def test_restore_review_refuses_unsafe_source_or_missing_selector_history(tmp_pa
     with pytest.raises(DataStoreError):
         registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, uuid4())
     assert not lock.exists() and _bytes(registry.root) == before
+
+
+def _inactive_with_recording(
+    registry: ProtectedProfileSelection, protector: _SyntheticProtector,
+) -> UUID:
+    target = uuid4()
+    stage_fresh_profile(registry.root / SLOTS_DIRECTORY / target.hex, protector)
+    repository = ProtectedApplicationRepository(registry._stage(target))
+    audio = BytesIO()
+    with wave.open(audio, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(8000)
+        stream.writeframes(b"\x00\x00\x01\x00" * 250)
+    state = repository.load()
+    state["profile"]["first_name"] = "synthetic-inactive-deletion"
+    repository.save(state)
+    repository.append_recording(audio.getvalue())
+    return target
+
+
+def test_inactive_deletion_preserves_selection_and_other_slots_under_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, active, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    other = uuid4()
+    stage_fresh_profile(registry.root / SLOTS_DIRECTORY / other.hex, protector)
+    # External synthetic backup/evidence is never part of the deletion.
+    backup = tmp_path / "retained.ttbackup"
+    backup.write_bytes(b"synthetic external evidence")
+    store = registry._stage(target)
+    target_path = store.path.parent
+    before = _bytes(registry.root)
+    plan = registry.review_inactive_deletion(target)
+    assert plan.ready and plan.current.slot_id == active and plan.target.slot_id == target
+    assert str(registry.root) not in repr(plan)
+    assert _bytes(registry.root) == before
+    marker = registry.root / RETIRED_DIRECTORY / (target.hex + ".retired")
+    assert not marker.exists()
+    remove = protected_profile_selection.remove_reviewed_payload
+    seen: list[bool] = []
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+
+    def checked_remove(
+        reviewed_store: protected_state_store.ProtectedStateStore,
+        entries: tuple[DeletionEntry, ...],
+    ) -> None:
+        assert marker.is_file() and marker.stat().st_size == 0
+        with pytest.raises(DataStoreError, match="locked"):
+            with ProtectedProfileSelection(registry.root, protector).open_selected_session():
+                pytest.fail("Deletion must hold the activity lease.")
+        with pytest.raises(DataStoreError, match="locked"):
+            store.load()
+        seen.append(True)
+        remove(reviewed_store, entries)
+
+    monkeypatch.setattr(protected_profile_selection, "remove_reviewed_payload", checked_remove)
+    assert registry.delete_inactive_slot(plan, confirmed=True) is None
+    assert seen == [True] and not target_path.exists() and marker.read_bytes() == b""
+    assert backup.read_bytes() == b"synthetic external evidence"
+    remaining = _bytes(registry.root)
+    relative_target = target_path.relative_to(registry.root)
+    assert {
+        path: value for path, value in before.items() if not path.is_relative_to(relative_target)
+    } == {
+        path: value for path, value in remaining.items()
+        if not path.is_relative_to(Path(RETIRED_DIRECTORY))
+    }
+    with registry.open_selected_session() as repository:
+        assert repository._profile_id == plan.current.profile_id
+    assert registry.review_reselection(other).ready
+    with pytest.raises(DataStoreError, match="retired"):
+        registry.review_restore_to_new_slot(backup, _BACKUP_PASSWORD, target)
+    # A direct closed-stage caller cannot make a retired slot selectable.
+    stage_fresh_profile(target_path, protector)
+    with pytest.raises(DataStoreError, match="retired"):
+        registry.review_reselection(target)
+    with pytest.raises(DataStoreError, match="retired"):
+        registry.review_inactive_deletion(target)
+
+
+def test_inactive_deletion_refuses_selected_cancel_busy_and_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, active, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    before = _bytes(registry.root)
+    with pytest.raises(DataStoreError, match="different inactive"):
+        registry.review_inactive_deletion(active)
+    plan = registry.review_inactive_deletion(target)
+    with pytest.raises(DataStoreError, match="Confirm"):
+        registry.delete_inactive_slot(plan, confirmed=False)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+    with registry.open_selected_session():
+        with pytest.raises(DataStoreError, match="locked"):
+            registry.delete_inactive_slot(plan, confirmed=True)
+    assert _bytes(registry.root) == before
+    store = registry._stage(target)
+    old = store.load()
+    store.save(old.state, expected_revision=old.revision)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    plan = registry.review_inactive_deletion(target)
+    registry.reselect(registry.review_reselection(target), confirmed=True)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    assert store.path.is_file() and not (registry.root / RETIRED_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("kind", ["unexpected", "hardlink", "symlink"])
+def test_inactive_deletion_refuses_unreviewed_or_linked_entries(
+    tmp_path: Path, kind: str,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    store = registry._stage(target)
+    plan = registry.review_inactive_deletion(target)
+    if kind == "unexpected":
+        extra = store.path.parent / "unmanaged.txt"
+        extra.write_bytes(b"synthetic unmanaged")
+    elif kind == "hardlink":
+        extra = tmp_path / "synthetic-linked-state"
+        try:
+            os.link(store.path, extra)
+        except OSError:
+            pytest.skip("Hard links unavailable in test filesystem.")
+    else:
+        extra = store.path.parent / "unmanaged-link"
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"synthetic outside")
+        try:
+            extra.symlink_to(outside)
+        except OSError:
+            pytest.skip("Symlinks unavailable in test filesystem.")
+    with pytest.raises(DataStoreError):
+        registry.review_inactive_deletion(target)
+    with pytest.raises(DataStoreError):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    assert store.path.is_file() and extra.exists()
+    assert not (registry.root / RETIRED_DIRECTORY).exists()
+
+
+def test_inactive_deletion_uncertain_removal_keeps_marker_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    plan = registry.review_inactive_deletion(target)
+    store = registry._stage(target)
+    marker = registry.root / RETIRED_DIRECTORY / (target.hex + ".retired")
+    audio = next(store.path.with_name(store.path.name + ".audio").iterdir())
+    before = store.path.read_bytes()
+
+    def fail_after_one(
+        _store: protected_state_store.ProtectedStateStore, _entries: tuple[DeletionEntry, ...],
+    ) -> None:
+        assert marker.is_file()
+        audio.unlink()  # Synthetic filesystem fault after one approved removal.
+        raise OSError("synthetic removal failure")
+
+    monkeypatch.setattr(protected_profile_selection, "remove_reviewed_payload", fail_after_one)
+    with pytest.raises(DataStoreError, match="preserve retired-slot evidence"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    assert marker.read_bytes() == b"" and not audio.exists()
+    assert store.path.read_bytes() == before and store.lock_path.is_file()
+    with pytest.raises(DataStoreError, match="retired"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    with pytest.raises(DataStoreError, match="retired"):
+        registry.review_reselection(target)
+    with registry.open_selected_session() as repository:
+        assert repository._profile_id == plan.current.profile_id
+
+
+def test_retired_history_is_ambiguous_without_selector_and_unsafe_marker_blocks(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    directory = root / RETIRED_DIRECTORY
+    directory.mkdir()
+    marker = directory / (uuid4().hex + ".retired")
+    marker.touch()
+    registry = ProtectedProfileSelection(root, _SyntheticProtector())
+    assert registry.inspect_selection() is SelectionCondition.HISTORY_AMBIGUOUS
+    with pytest.raises(DataStoreError):
+        registry.stage_fresh_initial(uuid4(), confirmed=True)
+    marker.write_bytes(b"synthetic invalid marker")
+    assert registry.inspect_selection() is SelectionCondition.UNAVAILABLE
+
+
+def test_inactive_deletion_binds_registry_and_physical_entry_identity(tmp_path: Path) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    plan = registry.review_inactive_deletion(target)
+    copy = tmp_path / "separate-registry"
+    shutil.copytree(registry.root, copy)
+    other = ProtectedProfileSelection(copy, protector)
+    before = _bytes(copy)
+    with pytest.raises(DataStoreError, match="registry differs"):
+        other.delete_inactive_slot(plan, confirmed=True)
+    assert _bytes(copy) == before
+    store = registry._stage(target)
+    original = store.path.read_bytes()
+    replacement = store.path.parent / "synthetic-replacement"
+    replacement.write_bytes(original)
+    os.replace(replacement, store.path)
+    with pytest.raises(DataStoreError, match="stale"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    assert store.path.read_bytes() == original
+    assert not (registry.root / RETIRED_DIRECTORY).exists()
+
+
+def test_inactive_deletion_failure_before_marker_preserves_every_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, _, protector = _registry(tmp_path / "registry")
+    target = _inactive_with_recording(registry, protector)
+    plan = registry.review_inactive_deletion(target)
+    before = _bytes(registry.root)
+
+    def failed_publish(_root: Path, _slot_id: UUID) -> Path:
+        raise OSError("synthetic retirement publication failure")
+
+    monkeypatch.setattr(registry, "_publish_retirement", failed_publish)
+    with pytest.raises(DataStoreError, match="preserve retired-slot evidence"):
+        registry.delete_inactive_slot(plan, confirmed=True)
+    assert _bytes(registry.root) == before
+    assert registry.review_inactive_deletion(target) == plan

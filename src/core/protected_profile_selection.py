@@ -1,12 +1,12 @@
 """Explicit selection and reselection of verified profiles, not default startup.
 
 A dedicated caller-selected registry has opaque UUID slots and one independently
-protected selection record. No absolute source path, plaintext profile data,
-automatic selection of an existing slot, replacement of profile data, deletion
-or fallback.
-All writers must be closed during review. Explicit selector writes and active
-sessions share an outer activity lock; isolated stage APIs remain closed-writer
-operations.
+protected selection record. No absolute source path or plaintext in the selector,
+automatic selection of an existing slot, replacement of profile data or fallback.
+Deletion is limited to separately reviewed inactive slots.
+All writers must be closed during review. Explicit administrative operations and
+active sessions share an outer activity lock; isolated stage APIs remain
+closed-writer operations.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -30,6 +31,12 @@ from core.legacy_profile_migration import (
     validate_legacy_snapshot,
 )
 from core.protected_backup import decode_portable_archive, read_portable_envelope
+from core.protected_deletion import (
+    DeletionEntry,
+    finish_reviewed_deletion,
+    remove_reviewed_payload,
+    review_deletion_entries,
+)
 from core.protected_profile_backup import (
     _prepare_backup_envelope,
     _publish_backup_envelope,
@@ -53,12 +60,14 @@ SLOTS_DIRECTORY = "profiles"
 _STATE_FILE = "profile.ttstate"
 _FORMAT = "active-profile-selection-v1"
 RECOVERY_DIRECTORY = "selector-recovery"
+RETIRED_DIRECTORY = "retired-slots"
 ACTIVITY_LOCK = "registry-activity.lock"
 _REGISTRY_ENTRIES = {
     SELECTION_FILE, SELECTION_FILE + ".lock", SLOTS_DIRECTORY, RECOVERY_DIRECTORY,
-    ACTIVITY_LOCK,
+    ACTIVITY_LOCK, RETIRED_DIRECTORY,
 }
 _EVIDENCE_NAME = re.compile(r"[0-9a-f]{64}\.ttstate")
+_RETIRED_NAME = re.compile(r"[0-9a-f]{32}\.retired")
 
 
 class SelectionCondition(StrEnum):
@@ -144,6 +153,26 @@ class SelectedRestorePlan:
 
 
 @dataclass(frozen=True)
+class InactiveDeletionPlan:
+    """Review of one complete inactive stage, precise entries and current selection."""
+
+    registry_root: Path = field(repr=False)
+    selector_id: UUID
+    selector_revision: str
+    current: ProfileSelectionPlan
+    target: ProfileSelectionPlan
+    entries: tuple[DeletionEntry, ...] = field(repr=False)
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.current.ready and self.target.ready
+            and self.current.slot_id != self.target.slot_id
+            and self.current.profile_id != self.target.profile_id
+        )
+
+
+@dataclass(frozen=True)
 class MissingSelectionRecoveryPlan:
     """Explicit target review after loss of a previously attempted selector."""
 
@@ -188,6 +217,23 @@ def _parse_id(value: object) -> UUID:
         raise DataStoreError("Invalid protected profile selection; review recovery.") from None
 
 
+def _require_retired_marker(path: Path) -> None:
+    info = path.lstat()
+    if (
+        not _RETIRED_NAME.fullmatch(path.name) or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1 or info.st_size != 0
+        or getattr(info, "st_file_attributes", 0) & 0x400
+    ):
+        raise DataStoreError("Unsafe retired-slot evidence; inspect registry.")
+
+
+def _safe_retirement_directory(path: Path) -> Path:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise DataStoreError("Unsafe retired-slot directory; inspect registry.")
+    return _safe_directory(path)
+
+
 class ProtectedProfileSelection:
     """Explicit selection record in a dedicated pre-existing protected root.
 
@@ -222,6 +268,14 @@ class ProtectedProfileSelection:
                         raise DataStoreError("Unsafe selector evidence; inspect registry.")
             except OSError:
                 raise DataStoreError("Cannot inspect selection recovery evidence.") from None
+        retired = root / RETIRED_DIRECTORY
+        if retired.exists() or retired.is_symlink() or retired.is_junction():
+            try:
+                directory = _safe_retirement_directory(retired)
+                for entry in directory.iterdir():
+                    _require_retired_marker(entry)
+            except OSError:
+                raise DataStoreError("Cannot inspect retired-slot evidence.") from None
         return root
 
     def _selector(self) -> ProtectedStateStore:
@@ -255,6 +309,7 @@ class ProtectedProfileSelection:
                     selector.path.exists()
                     or (selector.path.parent / RECOVERY_DIRECTORY).exists()
                     or (selector.path.parent / ACTIVITY_LOCK).exists()
+                    or (selector.path.parent / RETIRED_DIRECTORY).exists()
                     or any((selector.path.parent / SLOTS_DIRECTORY).iterdir())
                 ):
                     return SelectionCondition.HISTORY_AMBIGUOUS
@@ -289,6 +344,8 @@ class ProtectedProfileSelection:
         if not isinstance(slot_id, UUID):
             raise DataStoreError("Select an explicit opaque protected slot.")
         root = self._root()
+        if (root / RETIRED_DIRECTORY / (slot_id.hex + ".retired")).exists():
+            raise DataStoreError("Protected slot was retired; preserve it for review.")
         slots = _safe_directory(root / SLOTS_DIRECTORY)
         slot = _safe_directory(slots / slot_id.hex)
         if slot.parent != slots or slot.name != slot_id.hex:
@@ -306,9 +363,11 @@ class ProtectedProfileSelection:
         cls._require_absent(selector)
         lock = selector.lock_path
         evidence = selector.path.parent / RECOVERY_DIRECTORY
+        retired = selector.path.parent / RETIRED_DIRECTORY
         if (
             lock.exists() or lock.is_symlink() or lock.is_junction()
             or evidence.exists() or evidence.is_symlink() or evidence.is_junction()
+            or retired.exists() or retired.is_symlink() or retired.is_junction()
         ):
             raise DataStoreError("Prior selection activity; review explicit recovery.")
 
@@ -792,7 +851,10 @@ class ProtectedProfileSelection:
     def _restore_target(self, slot_id: UUID) -> Path:
         if not isinstance(slot_id, UUID):
             raise DataStoreError("Choose an explicit opaque restore slot.")
-        slots = _safe_directory(self._root() / SLOTS_DIRECTORY)
+        root = self._root()
+        if (root / RETIRED_DIRECTORY / (slot_id.hex + ".retired")).exists():
+            raise DataStoreError("Restore slot was retired; choose a different slot.")
+        slots = _safe_directory(root / SLOTS_DIRECTORY)
         target = slots / slot_id.hex
         if target.exists() or target.is_symlink() or target.is_junction():
             raise DataStoreError("Restore slot already exists; preserve it for review.")
@@ -927,6 +989,117 @@ class ProtectedProfileSelection:
             raise DataStoreError(
                 "Protected restore could not be completed; preserve the stage."
             ) from None
+
+    def review_inactive_deletion(self, slot_id: UUID) -> InactiveDeletionPlan:
+        """Review one complete inactive slot; never delete or retire during review."""
+        try:
+            root = self._root()
+            selected, current = self._review_current_selection()
+            if not isinstance(slot_id, UUID) or slot_id == current.slot_id:
+                raise DataStoreError("Choose a different inactive protected slot.")
+            store = self._stage(slot_id)
+            protected_state_store._check_path(store.lock_path)
+            if not store.lock_path.is_file():
+                raise DataStoreError("Inactive protected slot lock is missing; review recovery.")
+            target = self._review_stage(slot_id)
+            entries = review_deletion_entries(store, target.inventory)
+            plan = InactiveDeletionPlan(
+                root, selected.profile_id, selected.revision, current, target, entries,
+            )
+            if not plan.ready:
+                raise DataStoreError("Protected deletion requires a different ready inactive slot.")
+            if self._review_current_selection() != (selected, current) or self._root() != root:
+                raise DataStoreError("Protected selection changed; inspect it again.")
+            return plan
+        except OSError:
+            raise DataStoreError("Protected deletion review could not be completed.") from None
+
+    def _publish_retirement(self, root: Path, slot_id: UUID) -> Path:
+        """No-clobber persistent empty marker before any destructive operation."""
+        directory = root / RETIRED_DIRECTORY
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory = _safe_retirement_directory(directory)
+        marker = directory / (slot_id.hex + ".retired")
+        # An empty file is the entire non-sensitive history marker. Even an
+        # interrupted publication after creation is evidence, never a retry token.
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _require_retired_marker(marker)
+        return marker
+
+    def delete_inactive_slot(self, plan: InactiveDeletionPlan, *, confirmed: bool) -> None:
+        """Retire, then unlink only reviewed inactive encrypted profile entries.
+
+        Closed writers and outer activity ownership are mandatory. Once a
+        retirement marker is published no registry API may reuse that slot,
+        even if the bounded removal stops partway through. No automatic retry,
+        selected deletion, backup removal or secure erase guarantee.
+        """
+        if confirmed is not True:
+            raise DataStoreError("Confirm the reviewed inactive profile deletion.")
+        if (
+            type(plan) is not InactiveDeletionPlan
+            or type(plan.current) is not ProfileSelectionPlan
+            or type(plan.target) is not ProfileSelectionPlan or not plan.ready
+        ):
+            raise DataStoreError("Review a different ready inactive slot before deletion.")
+        retirement_attempted = False
+        try:
+            if self._root() != plan.registry_root:
+                raise DataStoreError("Protected deletion registry differs; inspect it again.")
+            selector = self._selector()
+            selected, slot_id, profile_id = self._read_selection(selector)
+            if (
+                selected.profile_id != plan.selector_id
+                or selected.revision != plan.selector_revision
+                or slot_id != plan.current.slot_id or profile_id != plan.current.profile_id
+                or slot_id == plan.target.slot_id or profile_id == plan.target.profile_id
+            ):
+                raise DataStoreError("Protected deletion plan is stale; inspect again.")
+            with self._activity():
+                reviewed = self.review_inactive_deletion(plan.target.slot_id)
+                if reviewed != plan:
+                    raise DataStoreError("Protected deletion plan is stale; inspect again.")
+                store = self._stage(reviewed.target.slot_id)
+                with store._locked_verified_snapshot(
+                    expected_revision=reviewed.target.revision,
+                    expected_inventory=reviewed.target.inventory,
+                ) as snapshot:
+                    if (
+                        snapshot.profile_id != reviewed.target.profile_id
+                        or selector.load(existing_lock_only=True) != selected
+                        or self._root() != reviewed.registry_root
+                        or review_deletion_entries(store, reviewed.target.inventory)
+                        != reviewed.entries
+                    ):
+                        raise DataStoreError("Protected deletion plan is stale; inspect again.")
+                    retirement_attempted = True
+                    marker = self._publish_retirement(
+                        reviewed.registry_root, reviewed.target.slot_id,
+                    )
+                    remove_reviewed_payload(store, reviewed.entries)
+                # Windows cannot unlink a file held by the target's OS lock.
+                # The outer gate and persistent marker continue to exclude
+                # cooperating operations until final removal and verification.
+                finish_reviewed_deletion(store, reviewed.entries)
+                _require_retired_marker(marker)
+                if (
+                    store.path.parent.exists() or store.path.parent.is_symlink()
+                    or store.path.parent.is_junction()
+                    or self._review_current_selection() != (selected, reviewed.current)
+                ):
+                    raise DataStoreError("Protected deletion could not be verified.")
+        except (OSError, DataStoreError) as exc:
+            if retirement_attempted:
+                raise DataStoreError(
+                    "Deletion incomplete or uncertain; preserve retired-slot evidence."
+                ) from None
+            if isinstance(exc, DataStoreError):
+                raise
+            raise DataStoreError("Protected deletion could not be completed.") from None
 
     def open_selected(self) -> ProtectedApplicationRepository:
         """Open only the authenticated selected slot with all writers closed.
