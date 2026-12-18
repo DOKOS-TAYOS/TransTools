@@ -11,6 +11,7 @@ from tkinter import BooleanVar, StringVar, Toplevel, messagebox, ttk
 from audio import analyze_audio, record_audio
 from config import UI_STYLE, get_audio_dir
 from config.env import get_env_from_schema
+from config.runtime_preferences import get_active_protected_preferences
 from config.theme import prepare_ttk_window
 from core.context import get_app_service
 from core.legacy_profile_migration import AUDIO_REFERENCE_PREFIX
@@ -171,7 +172,11 @@ def show_recording_dialog(parent, app_service=None) -> None:
     ).grid(column=0, row=4, columnspan=2, sticky="w", pady=(2, 4))
     ttk.Label(
         ready_frame,
-        text=t("recording.privacy_hint"),
+        text=t(
+            "recording.privacy_hint.protected"
+            if get_active_protected_preferences() is not None
+            else "recording.privacy_hint"
+        ),
         wraplength=560,
         justify="left",
     ).grid(column=0, row=5, columnspan=2, sticky="w", pady=(2, 4))
