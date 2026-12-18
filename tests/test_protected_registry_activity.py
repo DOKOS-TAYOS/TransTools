@@ -21,6 +21,8 @@ from core.protected_profile_selection import (
     SelectionCondition,
 )
 from core.protected_repository import ProtectedApplicationRepository
+from core.protected_startup import run_protected_app_session
+from core.service import AppService
 from utils import DataStoreError
 
 
@@ -233,3 +235,93 @@ except DataStoreError as exc:
         assert busy.returncode == 3, busy.stderr
     available = subprocess.run(command, timeout=30, check=False, capture_output=True)
     assert available.returncode == 0, available.stderr
+
+
+def test_protected_app_runner_scopes_service_and_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "registry"
+    registry, _, protector = _registry(root)
+    peer = ProtectedProfileSelection(root, protector)
+    contacts = tmp_path / "synthetic-contacts.json"
+    contacts.write_text("[]", encoding="utf-8")
+    marker_before = (root / SELECTION_FILE).read_bytes()
+    observed: list[AppService] = []
+
+    def no_legacy(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Protected runner must not resolve legacy service, privacy or contacts.")
+
+    monkeypatch.setattr("core.service.StateRepository", no_legacy)
+    monkeypatch.setattr("core.service.VoicePrivacyService", no_legacy)
+    monkeypatch.setattr("core.service.get_contacts_path", no_legacy)
+    monkeypatch.setattr("core.context.get_app_service", no_legacy)
+    monkeypatch.setattr(protected_state_store, "_LOCK_SECONDS", 0.05)
+
+    def run(service: AppService) -> None:
+        observed.append(service)  # Deliberately retain test reference to verify invalidation.
+        assert isinstance(service.repository, ProtectedApplicationRepository)
+        assert service.contacts_path == contacts
+        assert service.needs_onboarding()
+        with pytest.raises(DataStoreError, match="locked"):
+            with peer.open_selected_session():
+                pytest.fail("Activity lease not held throughout the application callback.")
+        state = service.get_state()
+        state["profile"]["first_name"] = "synthetic-app-session"
+        service.repository.save(state)
+
+    assert run_protected_app_session(registry, run, contacts_path=contacts) is None
+    assert len(observed) == 1
+    with pytest.raises(DataStoreError, match="session is closed"):
+        observed[0].get_state()
+    assert (root / SELECTION_FILE).read_bytes() == marker_before
+    with peer.open_selected_session() as repository:
+        assert repository.load()["profile"]["first_name"] == "synthetic-app-session"
+
+
+@pytest.mark.parametrize("failure", ["construct", "callback"])
+def test_protected_app_runner_releases_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    registry, _, _ = _registry(tmp_path / "registry")
+    repositories: list[ProtectedApplicationRepository] = []
+
+    def fail_constructor(
+        *, repository: ProtectedApplicationRepository, **_kwargs: object,
+    ) -> AppService:
+        repositories.append(repository)
+        raise RuntimeError("synthetic application failure")
+
+    def fail_callback(service: AppService) -> None:
+        assert failure == "callback"
+        assert isinstance(service.repository, ProtectedApplicationRepository)
+        repositories.append(service.repository)
+        raise RuntimeError("synthetic application failure")
+
+    if failure == "construct":
+        monkeypatch.setattr("core.service.AppService", fail_constructor)
+    with pytest.raises(RuntimeError, match="synthetic application failure"):
+        run_protected_app_session(
+            registry, fail_callback, contacts_path=tmp_path / "synthetic-contacts.json",
+        )
+    assert len(repositories) == 1
+    with pytest.raises(DataStoreError, match="session is closed"):
+        repositories[0].load()
+    with registry.open_selected_session() as repository:
+        assert repository.load()["profile"]["onboarding_completed"] is False
+
+
+def test_protected_app_runner_rejects_empty_registry_before_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "registry"
+    (root / SLOTS_DIRECTORY).mkdir(parents=True)
+    registry = ProtectedProfileSelection(root, _SyntheticProtector())
+    before = _bytes(root)
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("No service or callback is allowed without authenticated selection.")
+
+    monkeypatch.setattr("core.service.AppService", unexpected)
+    with pytest.raises(DataStoreError):
+        run_protected_app_session(registry, unexpected, contacts_path=tmp_path / "contacts.json")
+    assert _bytes(root) == before
