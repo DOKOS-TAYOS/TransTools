@@ -3,18 +3,25 @@
 The caller supplies the dedicated registry and authorized key protector through
 ProtectedProfileSelection. All other writers must be closed. This module never
 starts a legacy service or creates a registry, selector, stage or recovery plan.
-It does not hold a process-lifetime lease: integrate that lifecycle before
-exposing this path to normal application startup.
+Preparation is a closed-writer observation. The separate explicit runner holds
+an activity lease for a synchronous application callback; normal GUI startup
+still does not call either path.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.protected_profile_selection import ProtectedProfileSelection, SelectionCondition
 from core.protected_repository import ProtectedApplicationRepository
 from utils import DataStoreError
+
+if TYPE_CHECKING:
+    from core.service import AppService
 
 
 class ProtectedStartupRoute(StrEnum):
@@ -69,3 +76,27 @@ def prepare_protected_startup(selection: ProtectedProfileSelection) -> Protected
             ProtectedStartupRoute.SELECTED_STAGE_UNAVAILABLE, condition,
         )
     return ProtectedStartupResult(ProtectedStartupRoute.READY, condition, repository)
+
+
+def run_protected_app_session(
+    selection: ProtectedProfileSelection,
+    run: Callable[[AppService], None],
+    *,
+    contacts_path: Path,
+) -> None:
+    """Construct an explicit service inside the authenticated activity lease.
+
+    This is a synchronous integration boundary, not a GUI entry point or a
+    setup/recovery procedure. The supplied callback must finish and join all
+    workers and callbacks before returning or raising, and must not retain
+    service, plaintext or cipher references. A failed selection never creates
+    a service. Constructor and callback errors propagate without fallback or
+    logging here; the repository context invalidates access and releases its
+    lease even on error. Contacts are explicitly supplied, not inferred from
+    the legacy configuration. No singleton is set or returned.
+    """
+    with selection.open_selected_session() as repository:
+        from core.service import AppService
+
+        service = AppService(repository=repository, contacts_path=contacts_path)
+        run(service)
