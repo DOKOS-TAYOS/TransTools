@@ -144,10 +144,96 @@ def test_error_in_session_is_terminal_and_bounded(tmp_path: Path) -> None:
     assert get_active_protected_preferences() is None
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_main_declined_sensitive_data_does_not_enter_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool,
+) -> None:
+    paths = _paths(tmp_path)
+    marker = paths.root / "untouched"
+    if existing:
+        paths.root.mkdir()
+        marker.write_bytes(b"synthetic existing data")
+
+    calls: list[tuple[str, UUID | None]] = []
+
+    def decline(action: str, slot: UUID | None) -> bool:
+        calls.append((action, slot))
+        return False
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Declined privacy consent must not open protected storage.")
+
+    monkeypatch.setattr(store_main, "_windows_paths", lambda: paths)
+    monkeypatch.setattr(store_main, "_confirm", decline)
+    monkeypatch.setattr(store_main, "WindowsUserKeyProtector", unexpected)
+    monkeypatch.setattr(store_main, "launch_store", unexpected)
+    monkeypatch.setattr("tkinter.messagebox.showerror", unexpected)
+
+    assert store_main.main() == 0
+    assert calls == [("sensitive-data", None)]
+    if existing:
+        assert list(paths.root.iterdir()) == [marker]
+        assert marker.read_bytes() == b"synthetic existing data"
+    else:
+        assert not paths.root.exists()
+
+
+def test_sensitive_data_prompt_defaults_to_no(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tkinter import messagebox
+
+    def decline(title: str, message: str, *, default: str) -> bool:
+        assert title == "TransTools"
+        assert default == messagebox.NO
+        assert "salud y voz" in message and "health and voice" in message
+        assert "borrar datos existentes" in message and "delete existing data" in message
+        assert "Esta decisión no se guarda" in message and "This choice is not saved" in message
+        return False
+
+    monkeypatch.setattr(messagebox, "askyesno", decline)
+    assert store_main._confirm("sensitive-data", None) is False
+
+
+def test_main_accepts_sensitive_data_before_administration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    calls: list[str] = []
+    protector = _SyntheticProtector()
+
+    def accept(action: str, slot: UUID | None) -> bool:
+        assert action == "sensitive-data" and slot is None
+        calls.append("consent")
+        return True
+
+    def make_protector() -> _SyntheticProtector:
+        calls.append("protector")
+        return protector
+
+    def launch(
+        actual_paths: StorePaths, actual_protector: object, **callbacks: object,
+    ) -> LaunchOutcome:
+        assert actual_paths == paths
+        assert actual_protector is protector
+        assert callbacks["administer"] is store_main._administer
+        assert callbacks["confirm"] is accept
+        assert callbacks["run"] is store_main._run_menu
+        calls.append("launch")
+        return LaunchOutcome.CANCELLED
+
+    monkeypatch.setattr(store_main, "_windows_paths", lambda: paths)
+    monkeypatch.setattr(store_main, "_confirm", accept)
+    monkeypatch.setattr(store_main, "WindowsUserKeyProtector", make_protector)
+    monkeypatch.setattr(store_main, "launch_store", launch)
+    assert store_main.main() == 0
+    assert calls == ["consent", "protector", "launch"]
+    assert not paths.root.exists()
+
+
 def test_main_does_not_open_another_tk_dialog_after_session_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(store_main, "_windows_paths", lambda: _paths(tmp_path))
+    monkeypatch.setattr(store_main, "_confirm", lambda *_: True)
     monkeypatch.setattr(store_main, "launch_store", lambda *_, **__: LaunchOutcome.SESSION_FAILED)
     monkeypatch.setattr(
         "tkinter.messagebox.showerror", lambda *_: pytest.fail("Unexpected Tk callback loop"),
