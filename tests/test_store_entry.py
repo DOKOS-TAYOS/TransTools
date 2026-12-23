@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -233,12 +234,16 @@ def test_main_does_not_open_another_tk_dialog_after_session_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(store_main, "_windows_paths", lambda: _paths(tmp_path))
-    monkeypatch.setattr(store_main, "_confirm", lambda *_: True)
-    monkeypatch.setattr(store_main, "launch_store", lambda *_, **__: LaunchOutcome.SESSION_FAILED)
-    monkeypatch.setattr(
-        "tkinter.messagebox.showerror", lambda *_: pytest.fail("Unexpected Tk callback loop"),
-    )
+    consent = Mock(return_value=True)
+    failed_launch = Mock(return_value=LaunchOutcome.SESSION_FAILED)
+    unexpected_dialog = Mock()
+    monkeypatch.setattr(store_main, "_confirm", consent)
+    monkeypatch.setattr(store_main, "launch_store", failed_launch)
+    monkeypatch.setattr("tkinter.messagebox.showerror", unexpected_dialog)
     assert store_main.main() == 1
+    consent.assert_called_once_with("sensitive-data", None)
+    failed_launch.assert_called_once()
+    unexpected_dialog.assert_not_called()
 
 
 def test_malformed_preferences_block_before_session(tmp_path: Path) -> None:
