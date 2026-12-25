@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import struct
 import tempfile
 import time
@@ -106,9 +107,28 @@ def _split(data: bytes) -> tuple[UUID, bytes, bytes]:
     return UUID(bytes=identity), data[_PREFIX.size:offset], data[offset:]
 
 
+def _path_status(path: Path) -> os.stat_result | None:
+    """Distinguish a missing entry from inaccessible metadata, without following links."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise DataStoreError("Protected path could not be inspected.") from None
+
+
+def _path_present(path: Path) -> bool:
+    """True even for dangling links; non-absence errors must stop the operation."""
+    return _path_status(path) is not None
+
+
 def _check_path(path: Path) -> None:
     """Do not intentionally follow a symlink, junction or non-file state path."""
-    if path.is_symlink() or path.is_junction() or (path.exists() and not path.is_file()):
+    info = _path_status(path)
+    if info is not None and (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
         raise DataStoreError("Unsafe protected profile path.")
 
 
@@ -183,7 +203,7 @@ def _write_ciphertext(path: Path, content: bytes, *, create: bool) -> None:
 def publish_new_ciphertext(path: Path, content: bytes) -> None:
     """Flush and atomically publish an explicitly absent encrypted file."""
     _check_path(path)
-    if path.exists():
+    if _path_present(path):
         raise DataStoreError("Protected destination already exists; refusing to overwrite.")
     _write_ciphertext(path, content, create=True)
 
@@ -220,7 +240,7 @@ class ProtectedStateStore:
         # Parent creation is a separate caller decision, not a recovery action.
         with _exclusive_lock(self.lock_path):
             _check_path(self.path)
-            if self.path.exists():
+            if _path_present(self.path):
                 raise DataStoreError("Protected profile already exists; refusing to overwrite.")
             snapshot, data = self._prepare_create(state)
             _write_ciphertext(self.path, data, create=True)
@@ -324,7 +344,9 @@ class ProtectedStateStore:
         if not isinstance(object_id, UUID):
             raise DataStoreError("Invalid protected audio identity.")
         directory = self.path.with_name(self.path.name + ".audio")
-        if directory.is_symlink() or directory.is_junction():
+        if _path_present(directory) and (
+            directory.is_symlink() or directory.is_junction() or not directory.is_dir()
+        ):
             raise DataStoreError("Unsafe protected audio directory.")
         try:
             if create_dir:
@@ -373,7 +395,7 @@ class ProtectedStateStore:
         directory = self.path.with_name(self.path.name + ".audio")
         if directory.is_symlink() or directory.is_junction():
             raise DataStoreError("Unsafe protected audio directory.")
-        if not directory.exists():
+        if not _path_present(directory):
             return ()
         if not directory.is_dir():
             raise DataStoreError("Unsafe protected audio directory.")

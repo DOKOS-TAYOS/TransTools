@@ -26,6 +26,7 @@ from core.protected_state_store import (
     ProfileKeyProtector,
     ProtectedSnapshot,
     ProtectedStateStore,
+    _path_present,
     publish_new_ciphertext,
 )
 from utils import DataStoreError
@@ -35,7 +36,7 @@ def _check_audio_inventory(store: ProtectedStateStore, expected: set[str]) -> No
     folder = store.path.with_name(store.path.name + ".audio")
     if folder.is_symlink() or folder.is_junction():
         raise DataStoreError("Unsafe protected audio directory.")
-    if not folder.exists():
+    if not _path_present(folder):
         if expected:
             raise DataStoreError("Protected audio directory is missing.")
         return
@@ -167,7 +168,7 @@ def export_completed_stage(
     """Publish a verified password-encrypted v2 backup at a new explicit path."""
     try:
         destination = destination.expanduser().absolute()
-        if destination.exists() or destination.is_symlink() or destination.is_junction():
+        if _path_present(destination):
             raise DataStoreError("Backup destination already exists.")
         destination = destination.parent.resolve(strict=True) / destination.name
         if destination.is_relative_to(store.path.parent.resolve(strict=True)):
