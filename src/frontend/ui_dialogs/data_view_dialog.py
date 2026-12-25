@@ -364,21 +364,14 @@ def _build_calendar_tab(parent, app_service) -> None:
             "end",
             values=(t("data.voice_energy"), f"{summary['voice_energy_avg']:.3f}"),
         )
-        details.insert(
-            "",
-            "end",
-            values=(t("data.mood_happy"), f"{summary['voice_mood_happy_avg']:.3f}"),
-        )
-        details.insert(
-            "",
-            "end",
-            values=(t("data.mood_sad"), f"{summary['voice_mood_sad_avg']:.3f}"),
-        )
-        details.insert(
-            "",
-            "end",
-            values=(t("data.mood_angry"), f"{summary['voice_mood_angry_avg']:.3f}"),
-        )
+        if app_service.automatic_mood_enabled:
+            for key in ("happy", "sad", "angry"):
+                value = summary[f"voice_mood_{key}_avg"]
+                details.insert(
+                    "",
+                    "end",
+                    values=(t(f"data.mood_{key}"), f"{value:.3f}" if value is not None else empty),
+                )
         details.insert(
             "",
             "end",

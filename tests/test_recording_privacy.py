@@ -2,10 +2,14 @@
 
 from datetime import date
 from tkinter import Toplevel
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 
+from audio import analyzer
+from core.service import AppService
 from frontend.ui_dialogs import recording_dialog
 from frontend.ui_dialogs.onboarding_dialog import _build_summary_text
 
@@ -82,3 +86,56 @@ def test_onboarding_summary_does_not_display_disabled_dose() -> None:
         psych_visit="2026-12-17",
     )
     assert "synthetic-hidden-dose" not in summary
+
+
+def test_recording_uses_store_policy_without_legacy_mood_estimator() -> None:
+    service = Mock(spec=AppService)
+    service.automatic_mood_enabled = False
+    service.uses_protected_storage = True
+    audio = Mock()
+    target_date = date(2026, 12, 17)
+    with (
+        patch.object(recording_dialog, "analyze_audio") as analyze,
+        patch.object(recording_dialog, "_encode_wav", return_value=b"synthetic") as encode,
+    ):
+        recording_dialog._process_recorded_audio(
+            service,
+            audio,
+            44100,
+            target_date,
+            save_history=True,
+            save_audio=True,
+        )
+        analyze.assert_called_once_with(audio, 44100, estimate_mood=False)
+        encode.assert_called_once_with(audio, 44100)
+        service.add_protected_recording.assert_called_once_with(
+            target_date=target_date,
+            audio_wav=b"synthetic",
+            analysis=analyze.return_value,
+        )
+
+
+def test_analysis_disables_only_emotion_heuristic(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Mock the native/library DSP, not the application analyzer or mood heuristic.
+    backend = SimpleNamespace(
+        note_to_hz=lambda note: 65.0 if note == "C2" else 2093.0,
+        pyin=lambda *_args, **_kwargs: (np.array([180.0, np.nan, 220.0]), None, None),
+        feature=SimpleNamespace(rms=lambda **_kwargs: np.array([[0.1, 0.2]])),
+    )
+    monkeypatch.setattr(analyzer, "librosa", backend)
+    signal = np.zeros(22050)
+    with patch.object(
+        analyzer, "_estimate_mood_heuristic", wraps=analyzer._estimate_mood_heuristic
+    ) as estimate:
+        store = analyzer.analyze_audio(signal, 22050, estimate_mood=False)
+        assert store.mood is None
+        estimate.assert_not_called()
+        standalone = analyzer.analyze_audio(signal, 22050)
+        estimate.assert_called_once()
+    assert standalone.mood is not None
+    assert sum(standalone.mood) == pytest.approx(1.0)
+    assert store.pitch_mean_hz == standalone.pitch_mean_hz == 200.0
+    assert store.pitch_std_hz == standalone.pitch_std_hz == 20.0
+    assert store.pitch_min_hz == standalone.pitch_min_hz == 180.0
+    assert store.pitch_max_hz == standalone.pitch_max_hz == 220.0
+    assert store.energy_rms == standalone.energy_rms == pytest.approx(0.15)
