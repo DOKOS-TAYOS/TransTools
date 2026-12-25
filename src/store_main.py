@@ -173,6 +173,7 @@ def launch_store(
             contacts_path=paths.contacts,
             preferences_store=preferences,
             expected_selection=expected_selection,
+            automatic_mood_enabled=False,
         )
         if outcome is ProtectedSessionOutcome.COMPLETED:
             return LaunchOutcome.COMPLETED
@@ -215,6 +216,19 @@ def _prepare_initial_selection(
 
 
 _PROMPTS = {
+    "sensitive-data": (
+        "TransTools trata localmente los datos personales que elijas aportar, incluidos datos "
+        "sensibles de salud y voz. ¿Autorizas expresamente su tratamiento local durante esta "
+        "sesión para las funciones que elijas? Puedes usar la administración solo para revisar "
+        "o borrar datos existentes, sin añadir nuevos. La grabación y los informes legibles "
+        "requieren confirmaciones aparte. Si eliges No, se cerrará sin abrir perfiles. "
+        "Esta decisión no se guarda.\n\n"
+        "TransTools handles personal data you choose to provide locally, including sensitive "
+        "health and voice data. Do you expressly authorize local processing during this session "
+        "for the functions you choose? You can use administration only to review or delete "
+        "existing data, without adding new data. Recording and readable reports require separate "
+        "confirmations. Choose No to close without opening profiles. This choice is not saved."
+    ),
     "prepare": (
         "¿Preparar la ubicación local protegida? Después podrás crear un perfil vacío, "
         "restaurar una copia o importar datos anteriores. No se copiará nada automáticamente.\n\n"
@@ -278,8 +292,13 @@ def _administer(
 def main() -> int:
     """Windows-only candidate entry; bounded status without raw diagnostics."""
     try:
+        paths = _windows_paths()
+        # Real Store entry: ask before reading or preparing the protected layout.
+        # Acceptance is for this process only, not a persisted permission.
+        if not _confirm("sensitive-data", None):
+            return 0
         outcome = launch_store(
-            _windows_paths(),
+            paths,
             WindowsUserKeyProtector(),
             confirm=_confirm,
             run=_run_menu,

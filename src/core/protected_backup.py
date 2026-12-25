@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from core.legacy_profile_migration import valid_managed_name, validate_legacy_snapshot
+from core.protected_state_store import _path_present
 from utils import DataStoreError
 
 _MAGIC = b"TRANSTOOLS-BACKUP\x01"
@@ -77,7 +78,7 @@ def make_archive(source: Path, password: str) -> bytes:
         raise DataStoreError("Usa una contraseña de al menos 12 caracteres.")
     paths = [(name, source / name) for name in sorted(_REQUIRED)]
     audio = source / "audio"
-    if audio.exists() or audio.is_symlink():
+    if _path_present(audio):
         if audio.is_symlink() or audio.is_junction() or not audio.is_dir():
             raise DataStoreError("La carpeta de audio no es válida.")
         paths.extend((f"audio/{path.name}", path) for path in sorted(audio.iterdir()))

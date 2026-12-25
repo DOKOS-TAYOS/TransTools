@@ -12,12 +12,15 @@ logger = get_logger(__name__)
 def analyze_audio(
     audio: np.ndarray,
     sample_rate: int,
+    *,
+    estimate_mood: bool = True,
 ) -> VoiceAnalysisResult:
     """Analyze audio for pitch (F0) and energy.
 
     Args:
         audio: Float32 mono audio.
         sample_rate: Sample rate in Hz.
+        estimate_mood: Whether to run the legacy acoustic mood heuristic.
 
     Returns:
         VoiceAnalysisResult with pitch stats and energy.
@@ -63,11 +66,15 @@ def analyze_audio(
         rms = librosa.feature.rms(y=audio)[0]
         energy_rms = float(np.mean(rms)) if len(rms) > 0 else 0.0
 
-        mood = _estimate_mood_heuristic(
-            pitch_std_hz=pitch_std,
-            pitch_min_hz=pitch_min,
-            pitch_max_hz=pitch_max,
-            energy_rms=energy_rms,
+        mood = (
+            _estimate_mood_heuristic(
+                pitch_std_hz=pitch_std,
+                pitch_min_hz=pitch_min,
+                pitch_max_hz=pitch_max,
+                energy_rms=energy_rms,
+            )
+            if estimate_mood
+            else None
         )
 
         return VoiceAnalysisResult(

@@ -11,7 +11,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.protected_state_store import AudioObjectInfo, ProtectedStateStore
+from core.protected_state_store import AudioObjectInfo, ProtectedStateStore, _path_present
 from utils import DataStoreError
 
 
@@ -52,7 +52,7 @@ def review_deletion_entries(
     expected_names = {store.path.name, store.lock_path.name}
     expected_audio = {row.object_id.hex + ".ttaudio" for row in inventory}
     entries = [_entry(root, ".", directory=True)]
-    if audio_dir.exists() or audio_dir.is_symlink() or audio_dir.is_junction():
+    if _path_present(audio_dir):
         expected_names.add(audio_name)
         entries.append(_entry(root, audio_name, directory=True))
         if {path.name for path in audio_dir.iterdir()} != expected_audio:

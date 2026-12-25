@@ -51,6 +51,13 @@ Salvo la grabacion de voz, los demas registros trabajan con la fecha que elijas 
 - Cifra localmente las metricas sensibles de tono; el resto del perfil activo no esta cifrado integramente.
 - Si solo se conserva el WAV, no se crea una entrada de historial y se muestra la ruta del archivo al terminar. Las grabaciones permanecen en la carpeta local de audio.
 
+**Edicion Microsoft Store:** el punto de entrada protegido analiza las propiedades acusticas
+de la voz (F0, variabilidad, rango y energia), sin estimar emociones ni mostrar los antiguos
+indicadores automaticos en los resúmenes o informes. Los registros anteriores se conservan
+en el perfil y las copias completas; no son mediciones emocionales validadas. El bienestar
+autorreportado y la grabacion opcional se mantienen. Esta restriccion no cambia la
+funcionalidad de la version convencional iniciada desde los lanzadores de desarrollo.
+
 Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajuste de audio solo preselecciona la opcion de conservar el WAV, sin omitir la confirmacion.
 
 #### Registro de medicacion
@@ -62,7 +69,7 @@ Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajus
 - proxima fecha opcional
 - check-in de bienestar opcional en el mismo guardado
 
-Ademas, al arrancar la app puede avisar si una toma toca hoy o si ya hay tomas atrasadas.
+Ademas, al arrancar la app puede avisar de fechas programadas sin una toma registrada. Los avisos se basan en tu calendario y tus registros; no son instrucciones sobre como tomar medicacion.
 
 #### Otros registros
 
