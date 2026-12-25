@@ -59,6 +59,31 @@ def test_ci_workflow_runs_dependency_audit() -> None:
     assert "run: pip-audit" in workflow_text
 
 
+def test_runtime_manifests_are_equivalent_and_notice_files_are_declared() -> None:
+    """Prevent standalone installation and Store source requirements from drifting."""
+    project = tomllib.loads(_read_text("pyproject.toml"))["project"]
+    requirements = [
+        line.strip()
+        for line in _read_text("requirements.txt").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    declared = project["dependencies"]
+    assert sorted(requirements) == sorted(declared)
+    assert len(requirements) == len({_requirement_name(item).lower() for item in requirements})
+    assert project["license"] == "MIT"
+    assert set(project["license-files"]) == {"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"}
+    assert all((ROOT / path).is_file() for path in project["license-files"])
+
+
+def test_ci_checks_supported_and_maintained_runtimes() -> None:
+    """Keep the original compatibility runtime and test conventional CPython 3.14."""
+    workflow_text = _read_text(".github/workflows/ci.yml")
+    assert 'python-version: ["3.12", "3.14"]' in workflow_text
+    assert "python -m pip check" in workflow_text
+    assert workflow_text.index("- name: Pytest") < workflow_text.index("- name: Pip audit")
+    assert "continue-on-error" not in workflow_text
+
+
 def test_dev_dependencies_include_security_auditor() -> None:
     """The local/CI dev extra should install the dependency-audit command."""
     pyproject_data = tomllib.loads(_read_text("pyproject.toml"))

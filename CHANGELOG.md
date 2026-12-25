@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Confirm microphone activation for each recording and offer separate opt-in choices for local analysis/history and WAV retention. WAV-only mode does not analyze or create a history entry. Explain limits of local encryption and acoustic mood indicators before recording, and allow a nickname in onboarding.
 - Disable audio retention and persistent diagnostic logs by default for new configurations. Preserve explicitly configured values, including an empty `LOG_FILE` when saving settings.
 - Reopened development for privacy hardening and Microsoft Store preparation.
+- Prefer conventional CPython 3.14 for fresh local setup, preserve existing
+  environments and Python 3.12 compatibility, and exercise both runtimes in CI.
+- Use SPDX MIT package metadata and explicit license/notice files. Check runtime
+  requirement parity and dependency consistency and keep audits blocking in CI.
 
 ### Fixed
 

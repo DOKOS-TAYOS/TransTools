@@ -187,7 +187,7 @@ Si vienes de una version antigua que guardaba en `output/` dentro del proyecto, 
 
 ## Instalacion y arranque
 
-Ultima version publicada **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores.
+Ultima version publicada **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores. Para una instalacion nueva, se prefiere CPython 3.14 convencional si esta disponible; los scripts conservan alternativas compatibles y reutilizan una `.venv` existente sin migrarla automaticamente. CI comprueba 3.12 y 3.14 en Windows y Linux; el resultado de CI no sustituye la validacion nativa de Store.
 
 ### Windows PowerShell
 
@@ -236,13 +236,14 @@ La ruta impresa debe ser la carpeta de prueba elegida. Tras guardar un registro 
 El arranque habitual (legacy) carga explícitamente `.env` con prioridad sobre las variables del proceso. Importar módulos no carga el archivo; los comandos de diagnóstico anteriores lo hacen explícitamente. Por eso se configura la ruta en el archivo antes de arrancar. No abras perfiles ni claves reales para esta prueba.
 
 ### Comprobaciones de desarrollo
-Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`.
+Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`. Los requisitos de ejecucion de `requirements.txt` deben coincidir con `project.dependencies` en `pyproject.toml`; CI comprueba esa paridad. La distribucion de Store tiene su propio conjunto de versiones y hashes revisados, no el entorno de desarrollo.
 
 #### Windows (PowerShell)
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+python -m pip check
 ruff check .
 pip-audit
 pyright
@@ -254,6 +255,7 @@ pytest -q
 ```bash
 source .venv/bin/activate
 pip install -e ".[dev]"
+python -m pip check
 ruff check .
 pip-audit
 pyright
