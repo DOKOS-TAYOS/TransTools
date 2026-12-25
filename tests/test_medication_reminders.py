@@ -21,9 +21,11 @@ def test_due_medication_alerts_show_today_and_compact_history(app_service) -> No
 
     alerts = app_service.get_due_alerts(today=date(2026, 3, 6))
     assert len(alerts) == 2
-    assert alerts[0] == "No consta una toma registrada para la fecha programada de hoy."
+    assert alerts[0] == (
+        "No consta una toma de medicación registrada para la fecha programada de hoy."
+    )
     assert alerts[1] == (
-        "Fechas programadas sin toma registrada desde 2026-03-01: 5."
+        "Fechas programadas de medicación sin toma registrada desde 2026-03-01: 5."
     )
 
 
@@ -73,6 +75,6 @@ def test_english_alerts_describe_logs_not_dose_instructions(
     app_service.add_medication_record(date(2026, 3, 3), False, None, None, None)
     assert app_service.get_due_alerts(today=date(2026, 3, 5)) == [
         "No medication dose is logged as taken for today's scheduled date.",
-        "Scheduled dates without a logged dose taken since 2026-03-03: 1.",
+        "Scheduled medication dates without a logged dose taken since 2026-03-03: 1.",
     ]
     assert app_service.get_due_alerts(today=date(2026, 2, 28)) == []
