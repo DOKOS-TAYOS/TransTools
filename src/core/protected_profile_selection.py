@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
 import stat
@@ -20,7 +21,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from uuid import UUID
 
 from core import protected_state_store
@@ -242,6 +243,17 @@ class CorruptSelectionRecoveryPlan:
     @property
     def ready(self) -> bool:
         return self.target.ready
+
+
+def _is_reserved_path(path: PurePath) -> bool:
+    """Use current Windows reserved-path rules, with a Python 3.12 fallback."""
+    if not isinstance(path, PureWindowsPath):
+        return False
+    isreserved = getattr(ntpath, "isreserved", None)
+    if isreserved is not None:
+        return bool(isreserved(path))
+    # Python 3.12 has no ntpath.isreserved; the pathlib API is still supported.
+    return path.is_reserved()
 
 
 def _safe_directory(path: Path) -> Path:
@@ -822,7 +834,7 @@ class ProtectedProfileSelection:
         if (
             not isinstance(destination, Path) or not destination.is_absolute()
             or ".." in destination.parts or destination.suffix.lower() != ".ttbackup"
-            or ":" in destination.name or destination.is_reserved()
+            or ":" in destination.name or _is_reserved_path(destination)
             or destination.name.endswith((" ", "."))
         ):
             raise DataStoreError("Choose an absolute external .ttbackup file.")

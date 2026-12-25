@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,7 +64,7 @@ jobs:
 
       - name: Pip audit
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pip-audit
+        run: pip-audit --skip-editable --strict
 
   required-pr-ci:
     name: ${{ github.event_name == 'pull_request' && 'required-pr-ci' || 'push-ci-summary' }}

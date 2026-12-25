@@ -82,6 +82,9 @@ def test_ci_checks_supported_and_maintained_runtimes() -> None:
     assert "python -m pip check" in workflow_text
     assert workflow_text.index("- name: Pytest") < workflow_text.index("- name: Pip audit")
     assert "continue-on-error" not in workflow_text
+    assert "branches: [main]" in workflow_text
+    assert "workflow_dispatch:" in workflow_text
+    assert "pip-audit --skip-editable --strict" in workflow_text
 
 
 def test_dev_dependencies_include_security_auditor() -> None:

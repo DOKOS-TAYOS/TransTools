@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environments and Python 3.12 compatibility, and exercise both runtimes in CI.
 - Use SPDX MIT package metadata and explicit license/notice files. Check runtime
   requirement parity and dependency consistency and keep audits blocking in CI.
+- Avoid redundant branch-push CI when a pull request already exercises the change;
+  keep default-branch, tag and manual runs. Use the modern Windows reserved-path
+  API on Python 3.13+ while retaining the Python 3.12 fallback.
 
 ### Fixed
 
