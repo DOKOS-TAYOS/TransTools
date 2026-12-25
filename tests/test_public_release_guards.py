@@ -56,7 +56,13 @@ def test_ci_workflow_runs_dependency_audit() -> None:
     workflow_text = _read_text(".github/workflows/ci.yml")
 
     assert "- name: Pip audit" in workflow_text
-    assert "run: pip-audit" in workflow_text
+    audit_step = workflow_text.split("- name: Pip audit", 1)[1].split("required-pr-ci:", 1)[0]
+    assert "python -m pip uninstall --yes transtools" in audit_step
+    assert "python -m pip check" in audit_step
+    assert "pip-audit --strict" in audit_step
+    assert "--skip-editable" not in audit_step
+    assert "--ignore-vuln" not in audit_step
+    assert audit_step.index("pip uninstall") < audit_step.index("pip-audit --strict")
 
 
 def test_runtime_manifests_are_equivalent_and_notice_files_are_declared() -> None:
@@ -84,7 +90,6 @@ def test_ci_checks_supported_and_maintained_runtimes() -> None:
     assert "continue-on-error" not in workflow_text
     assert "branches: [main]" in workflow_text
     assert "workflow_dispatch:" in workflow_text
-    assert "pip-audit --skip-editable --strict" in workflow_text
 
 
 def test_dev_dependencies_include_security_auditor() -> None:

@@ -64,7 +64,13 @@ jobs:
 
       - name: Pip audit
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pip-audit --skip-editable --strict
+        shell: bash
+        # Strict mode rejects skipped editable distributions. Remove only our local
+        # project after tests; all installed runtime/dev dependencies remain for audit.
+        run: |
+          python -m pip uninstall --yes transtools
+          python -m pip check
+          pip-audit --strict
 
   required-pr-ci:
     name: ${{ github.event_name == 'pull_request' && 'required-pr-ci' || 'push-ci-summary' }}
