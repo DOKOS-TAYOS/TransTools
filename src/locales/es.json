@@ -134,6 +134,7 @@
     "recording.save_history_now":  "Añadir las métricas de voz analizadas al historial",
     "recording.privacy_hint":  "El micrófono solo se activa tras confirmar. El análisis es local y solo se realiza si eliges guardar métricas. Los indicadores de ánimo son aproximaciones acústicas, no mediciones del estado emocional ni diagnósticos. Los archivos locales de uso diario no están cifrados íntegramente.",
     "recording.privacy_hint.protected":  "La grabación comienza solo tras confirmarla. El análisis es local y solo se realiza si eliges guardar métricas. Los indicadores de ánimo son aproximaciones acústicas, no diagnósticos. El audio conservado y los registros del perfil activo se cifran localmente.",
+    "recording.privacy_hint.store":  "La grabación comienza solo tras confirmarla. Si eliges guardar métricas, el análisis local describe propiedades acústicas de la voz, sin estimar emociones ni realizar diagnósticos. El audio conservado y los registros del perfil activo se cifran localmente.",
     "recording.choose_retention":  "Selecciona al menos una opción de guardado para grabar, o cierra este diálogo.",
     "recording.confirm_title":  "Confirmar micrófono y guardado",
     "recording.confirm_body":  "¿Activar ahora el micrófono? El análisis y guardado serán locales.\n\nAnalizar y añadir métricas al historial: {history}\nConservar el WAV: {audio}\n\nElige No para cambiar las opciones sin grabar.",

@@ -173,6 +173,7 @@ def launch_store(
             contacts_path=paths.contacts,
             preferences_store=preferences,
             expected_selection=expected_selection,
+            automatic_mood_enabled=False,
         )
         if outcome is ProtectedSessionOutcome.COMPLETED:
             return LaunchOutcome.COMPLETED
