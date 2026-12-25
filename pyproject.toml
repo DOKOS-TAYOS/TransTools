@@ -55,6 +55,10 @@ py-modules = ["bootstrap_cli", "main", "i18n"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+locales = ["*.json"]
+data = ["contacts.json"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
