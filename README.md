@@ -62,7 +62,7 @@ Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajus
 - proxima fecha opcional
 - check-in de bienestar opcional en el mismo guardado
 
-Ademas, al arrancar la app puede avisar si una toma toca hoy o si ya hay tomas atrasadas.
+Ademas, al arrancar la app puede avisar de fechas programadas sin una toma registrada. Los avisos se basan en tu calendario y tus registros; no son instrucciones sobre como tomar medicacion.
 
 #### Otros registros
 
