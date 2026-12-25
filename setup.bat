@@ -17,6 +17,20 @@ if not "%EXIT_CODE%"=="0" (
 exit /b %EXIT_CODE%
 
 :resolve_python
+py -3.14 --version >nul 2>&1
+if not errorlevel 1 (
+    set "PYTHON_EXE=py"
+    set "PYTHON_ARGS=-3.14"
+    exit /b 0
+)
+
+py -3.13 --version >nul 2>&1
+if not errorlevel 1 (
+    set "PYTHON_EXE=py"
+    set "PYTHON_ARGS=-3.13"
+    exit /b 0
+)
+
 py -3.12 --version >nul 2>&1
 if not errorlevel 1 (
     set "PYTHON_EXE=py"
