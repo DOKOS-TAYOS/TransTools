@@ -308,3 +308,40 @@ def test_revision_changes_while_rendering_refuse_final_output(
         with pytest.raises(DataStoreError, match="stale"):
             export_readable(service, plan, confirmed=True)
         assert not destination.exists()
+
+
+@pytest.mark.parametrize("format", ["csv", "xlsx"])
+def test_store_readable_report_excludes_automatic_mood(
+    tmp_path: Path,
+    format: ReadableFormat,
+) -> None:
+    with _service(tmp_path) as (_, historical):
+        # The previous source API seeded historical automatic scores.
+        service = AppService(
+            repository=historical.repository,
+            contacts_path=historical.contacts_path,
+            automatic_mood_enabled=False,
+        )
+        assert service.get_state()["records"]["voice"][0]["mood_auto"]
+        destination = tmp_path / ("store." + format)
+        plan = _review(service, destination, format)
+        export_readable(service, plan, confirmed=True)
+        if format == "csv":
+            header = destination.read_text(encoding="utf-8").splitlines()[0]
+            assert "voice_energy_avg" in header
+            assert "voice_mood_" not in header
+            assert "pitch_mean_hz" not in header
+        else:
+            workbook = load_workbook(destination, read_only=True)
+            try:
+                daily = next(workbook["resumen_diario"].values)
+                weekly = next(workbook["voz_semanal"].values)
+                assert "voice_energy_avg" in daily
+                assert not any(str(col).startswith("voice_mood_") for col in daily)
+                assert "pitch_mean_hz" in weekly
+                assert "energy_rms" in weekly
+                assert not any(str(col).startswith("mood_") for col in weekly)
+            finally:
+                workbook.close()
+        # The reports are projections, not changes to the complete backup data.
+        assert service.get_state()["records"]["voice"][0]["mood_auto"]

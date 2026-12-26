@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
+from core.service import AppService
 from core.types import VoiceAnalysisResult
 
 
@@ -106,3 +107,18 @@ def test_export_frames_include_companion_sheets(app_service) -> None:
     assert "hoja_ruta" in frames
     assert "citas_preparadas" in frames
     assert "bienestar" in frames
+
+
+def test_standalone_retains_mood_and_excludes_missing_scores(app_service: AppService) -> None:
+    assert app_service.automatic_mood_enabled
+    first, second = date(2026, 3, 2), date(2026, 3, 4)
+    analysis, _ = _sample(200.0, first)
+    missing = VoiceAnalysisResult(220, 12, 200, 240, 0.1, None)
+    app_service.add_voice_record(first, analysis, None, None)
+    app_service.add_voice_record(second, missing, None, None)
+    assert app_service.get_daily_summary(first)["voice_mood_happy_avg"] == 0.5
+    assert app_service.get_daily_summary(second)["voice_mood_happy_avg"] is None
+    assert app_service.get_weekly_voice_summary()[0]["mood_happy"] == 0.5
+    frames = app_service.to_export_frames()
+    assert frames["voz_semanal"]["mood_happy"].tolist() == [0.5]
+    assert "voice_mood_happy_avg" in frames["resumen_diario"].columns

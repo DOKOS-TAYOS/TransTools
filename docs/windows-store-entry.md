@@ -11,6 +11,18 @@ This is a candidate source entry, not a package, certification or release.
   `data/contacts.json` relative to the entry module. Package virtualization,
   actual path properties and bundled resource layout still need Windows
   package acceptance.
+- The actual Store entry asks for express permission to handle local personal
+  records, including sensitive health and voice information, before inspecting
+  or creating the protected layout or constructing its key protector. This
+  bilingual, default-No prompt covers the current process only; no permission
+  record is persisted or transmitted. No (including closing the prompt)
+  exits without opening profiles. Yes allows the existing administration
+  and selected-profile flows; it does not require entering new personal
+  data, and administration can be used solely to review or delete existing
+  profiles. Existing separate setup, selection, restore/import, deletion,
+  microphone/retention and readable-report confirmations remain in place.
+  This is a source-level consent control, not a legal or installed-test
+  conclusion; the injected `launch_store` diagnostic API is unchanged.
 - Declining new setup creates nothing. After explicit creation, the staged
   profile requires separate selection confirmation. Cancelling leaves the
   stage intact. With no authenticated selection and ambiguous history,

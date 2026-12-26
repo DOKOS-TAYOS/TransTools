@@ -16,7 +16,7 @@ class VoiceAnalysisResult:
         pitch_min_hz: Minimum pitch in Hz.
         pitch_max_hz: Maximum pitch in Hz.
         energy_rms: RMS energy value.
-        mood: [happy, sad, angry] scores in 0..1 range.
+        mood: Legacy [happy, sad, angry] heuristic scores, or None if disabled.
     """
 
     pitch_mean_hz: float
@@ -24,7 +24,7 @@ class VoiceAnalysisResult:
     pitch_min_hz: float
     pitch_max_hz: float
     energy_rms: float
-    mood: list[float]
+    mood: list[float] | None
 
 
 JourneyStage = Literal["transitioning", "post_transition"]

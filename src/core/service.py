@@ -76,6 +76,8 @@ class AppService:
         repository: ProfileRepository | None = None,
         privacy: VoiceMetricsCipher | None = None,
         contacts_path: Path | None = None,
+        *,
+        automatic_mood_enabled: bool = True,
     ) -> None:
         """Initialize service facade.
 
@@ -83,6 +85,7 @@ class AppService:
             repository: Optional custom repository for tests.
             privacy: Optional privacy service.
             contacts_path: Optional contacts file path (default: src/data/contacts.json).
+            automatic_mood_enabled: Entry-specific policy; the Store disables the legacy heuristic.
         """
         self.repository = repository if repository is not None else StateRepository()
         if isinstance(self.repository, ProtectedApplicationRepository):
@@ -92,7 +95,13 @@ class AppService:
         else:
             self.privacy = privacy if privacy is not None else VoicePrivacyService()
         self.contacts_path = contacts_path or get_contacts_path()
+        self._automatic_mood_enabled = automatic_mood_enabled
         self._initialize_state()
+
+    @property
+    def automatic_mood_enabled(self) -> bool:
+        """Whether the entry permits legacy automatic mood scores."""
+        return self._automatic_mood_enabled
 
     def _initialize_state(self) -> None:
         """Ensure state has required defaults and migrate legacy voice entries."""
@@ -656,11 +665,6 @@ class AppService:
         audio_saved_path: str | None,
     ) -> dict[str, Any]:
         """Build one voice record without storing it."""
-        mood_auto = {
-            "happy": float((analysis.mood + [0, 0, 0])[0]),
-            "sad": float((analysis.mood + [0, 0, 0])[1]),
-            "angry": float((analysis.mood + [0, 0, 0])[2]),
-        }
         sensitive = {
             "pitch_mean_hz": float(analysis.pitch_mean_hz),
             "pitch_std_hz": float(analysis.pitch_std_hz),
@@ -668,16 +672,18 @@ class AppService:
             "pitch_max_hz": float(analysis.pitch_max_hz),
         }
         encrypted = self.privacy.encrypt_metrics(sensitive)
-        return {
+        record: dict[str, Any] = {
             "id": uuid4().hex,
             "recorded_at": utc_now_iso(),
             "target_date": target_date.isoformat(),
             "energy_rms": float(analysis.energy_rms),
-            "mood_auto": mood_auto,
             "mood_self": mood_self,
             "tone_encrypted": encrypted,
             "audio_saved_path": self._normalize_optional_text(audio_saved_path),
         }
+        if self.automatic_mood_enabled and analysis.mood is not None and len(analysis.mood) == 3:
+            record["mood_auto"] = dict(zip(("happy", "sad", "angry"), map(float, analysis.mood)))
+        return record
 
     @staticmethod
     def _sort_rows(
@@ -769,12 +775,15 @@ class AppService:
         include_sensitive: bool,
     ) -> list[dict[str, Any]]:
         """Optionally enrich voice rows with decrypted tone metrics."""
-        if not include_sensitive:
+        if not include_sensitive and self.automatic_mood_enabled:
             return list(rows)
         hydrated: list[dict[str, Any]] = []
         for row in rows:
             enriched = dict(row)
-            enriched["tone"] = self.privacy.decrypt_metrics(row.get("tone_encrypted"))
+            if not self.automatic_mood_enabled:
+                enriched.pop("mood_auto", None)
+            if include_sensitive:
+                enriched["tone"] = self.privacy.decrypt_metrics(row.get("tone_encrypted"))
             hydrated.append(enriched)
         return hydrated
 
@@ -820,29 +829,29 @@ class AppService:
                 bucket["pitch_max_hz"].append(float(tone.get("pitch_max_hz", 0.0)))
                 bucket["pitch_std_hz"].append(float(tone.get("pitch_std_hz", 0.0)))
             bucket["energy_rms"].append(float(row.get("energy_rms", 0.0)))
-            mood = row.get("mood_auto", {})
-            bucket["mood_happy"].append(float(mood.get("happy", 0.0)))
-            bucket["mood_sad"].append(float(mood.get("sad", 0.0)))
-            bucket["mood_angry"].append(float(mood.get("angry", 0.0)))
+            if self.automatic_mood_enabled:
+                mood = row.get("mood_auto") or {}
+                for key in ("happy", "sad", "angry"):
+                    if mood.get(key) is not None:
+                        bucket[f"mood_{key}"].append(float(mood[key]))
 
         result: list[dict[str, Any]] = []
         for week_start, values in sorted(buckets.items()):
             if len(values["days"]) < 2:
                 continue
-            result.append(
-                {
-                    "week_start": week_start,
-                    "samples": values["samples"],
-                    "pitch_mean_hz": self._safe_mean(values["pitch_mean_hz"]),
-                    "pitch_min_hz": self._safe_mean(values["pitch_min_hz"]),
-                    "pitch_max_hz": self._safe_mean(values["pitch_max_hz"]),
-                    "pitch_std_hz": self._safe_mean(values["pitch_std_hz"]),
-                    "energy_rms": self._safe_mean(values["energy_rms"]),
-                    "mood_happy": self._safe_mean(values["mood_happy"]),
-                    "mood_sad": self._safe_mean(values["mood_sad"]),
-                    "mood_angry": self._safe_mean(values["mood_angry"]),
-                }
-            )
+            summary: dict[str, Any] = {
+                "week_start": week_start,
+                "samples": values["samples"],
+                "pitch_mean_hz": self._safe_mean(values["pitch_mean_hz"]),
+                "pitch_min_hz": self._safe_mean(values["pitch_min_hz"]),
+                "pitch_max_hz": self._safe_mean(values["pitch_max_hz"]),
+                "pitch_std_hz": self._safe_mean(values["pitch_std_hz"]),
+                "energy_rms": self._safe_mean(values["energy_rms"]),
+            }
+            if self.automatic_mood_enabled:
+                for key in ("mood_happy", "mood_sad", "mood_angry"):
+                    summary[key] = self._safe_mean(values[key]) if values[key] else None
+            result.append(summary)
         return result
 
     def get_weekly_voice_summary(self) -> list[dict[str, Any]]:
@@ -1308,18 +1317,24 @@ class AppService:
         habits = list(snapshot["habits_by_date"].get(day_key, []))
         wellbeing = list(snapshot["wellbeing_by_date"].get(day_key, []))
 
-        mood_h = [float(v.get("mood_auto", {}).get("happy", 0.0)) for v in voice]
-        mood_s = [float(v.get("mood_auto", {}).get("sad", 0.0)) for v in voice]
-        mood_a = [float(v.get("mood_auto", {}).get("angry", 0.0)) for v in voice]
         energy = [float(v.get("energy_rms", 0.0)) for v in voice]
+        mood_summary: dict[str, float | None] = {}
+        if self.automatic_mood_enabled:
+            for key in ("happy", "sad", "angry"):
+                values = [
+                    float(mood[key])
+                    for row in voice
+                    if (mood := row.get("mood_auto") or {}).get(key) is not None
+                ]
+                mood_summary[f"voice_mood_{key}_avg"] = (
+                    self._safe_mean(values) if values or not voice else None
+                )
 
         return {
             "date": day_key,
             "voice_samples": len(voice),
             "voice_energy_avg": self._safe_mean(energy),
-            "voice_mood_happy_avg": self._safe_mean(mood_h),
-            "voice_mood_sad_avg": self._safe_mean(mood_s),
-            "voice_mood_angry_avg": self._safe_mean(mood_a),
+            **mood_summary,
             "medication": meds,
             "visits": visits,
             "other_events": events,
@@ -1443,9 +1458,11 @@ class AppService:
                     "pitch_max_hz",
                     "pitch_std_hz",
                     "energy_rms",
-                    "mood_happy",
-                    "mood_sad",
-                    "mood_angry",
+                    *(
+                        ["mood_happy", "mood_sad", "mood_angry"]
+                        if self.automatic_mood_enabled
+                        else []
+                    ),
                 ]
             )
 
@@ -1467,9 +1484,15 @@ class AppService:
                     "date": summary["date"],
                     "voice_samples": summary["voice_samples"],
                     "voice_energy_avg": summary["voice_energy_avg"],
-                    "voice_mood_happy_avg": summary["voice_mood_happy_avg"],
-                    "voice_mood_sad_avg": summary["voice_mood_sad_avg"],
-                    "voice_mood_angry_avg": summary["voice_mood_angry_avg"],
+                    **{
+                        field: summary[field]
+                        for field in (
+                            "voice_mood_happy_avg",
+                            "voice_mood_sad_avg",
+                            "voice_mood_angry_avg",
+                        )
+                        if field in summary
+                    },
                     "medication_entries": len(summary["medication"]),
                     "visit_entries": len(summary["visits"]),
                     "event_entries": len(summary["other_events"]),

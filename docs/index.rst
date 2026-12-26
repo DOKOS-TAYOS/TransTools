@@ -28,7 +28,7 @@ Los principios actuales de la aplicacion son:
 - datos guardados localmente
 - metricas sensibles de tono cifradas con clave local
 - tono visible solo en agregados semanales
-- exportacion e importacion del perfil incluyendo la clave local de voz
+- copia completa del perfil protegida con contrasena, con restauracion autenticada y la clave local de voz; el perfil activo no esta cifrado integramente
 
 Por defecto, los datos se guardan en la carpeta de usuario del sistema:
 

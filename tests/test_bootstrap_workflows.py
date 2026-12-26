@@ -5,9 +5,12 @@ from __future__ import annotations
 import io
 import shutil
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from uuid import uuid4
+
+import pytest
 
 from bootstrap.run_workflow import run_application
 from bootstrap.runtime import build_project_paths
@@ -40,6 +43,45 @@ def _make_workspace_temp_dir() -> Path:
     temp_dir = (ROOT / "output" / f"bootstrap_{uuid4().hex}").resolve()
     temp_dir.mkdir(parents=True, exist_ok=True)
     return temp_dir
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX shell dispatch test")
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [
+        (("python3.14", "python3.13", "python3"), "python3.14"),
+        (("python3.13", "python3"), "python3.13"),
+        (("python3",), "python3"),
+        (("python",), "python"),
+    ],
+)
+def test_setup_shell_prefers_maintained_runtime_when_available(
+    tmp_path: Path, available: tuple[str, ...], expected: str
+) -> None:
+    """Check interpreter dispatch without creating a venv or installing packages."""
+    bash = shutil.which("bash")
+    dirname = shutil.which("dirname")
+    if bash is None or dirname is None:
+        pytest.skip("Bash and dirname are required")
+    (tmp_path / "dirname").symlink_to(dirname)
+    for name in available:
+        interpreter = tmp_path / name
+        interpreter.write_text('#!/bin/sh\nprintf \'%s\\n\' "$0" "$@"\n', encoding="utf-8")
+        interpreter.chmod(0o755)
+    result = subprocess.run(
+        [bash, str(ROOT / "setup.sh"), "--skip-shortcut"],
+        cwd=ROOT,
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        str(tmp_path / expected),
+        "src/bootstrap_cli.py",
+        "setup",
+        "--skip-shortcut",
+    ]
 
 
 def test_run_setup_bootstraps_venv_and_env_file() -> None:

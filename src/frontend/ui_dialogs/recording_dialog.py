@@ -101,7 +101,12 @@ def _process_recorded_audio(
     """Analyze and persist only the information selected before recording."""
     if not (save_history or save_audio):
         return ""
-    result: VoiceAnalysisResult | None = analyze_audio(audio, sample_rate) if save_history else None
+    result: VoiceAnalysisResult | None = None
+    if save_history:
+        if isinstance(app_service, AppService) and not app_service.automatic_mood_enabled:
+            result = analyze_audio(audio, sample_rate, estimate_mood=False)
+        else:
+            result = analyze_audio(audio, sample_rate)
     if save_audio and isinstance(app_service, AppService) and app_service.uses_protected_storage:
         return app_service.add_protected_recording(
             target_date=target_date,
@@ -173,9 +178,13 @@ def show_recording_dialog(parent, app_service=None) -> None:
     ttk.Label(
         ready_frame,
         text=t(
-            "recording.privacy_hint.protected"
-            if get_active_protected_preferences() is not None
-            else "recording.privacy_hint"
+            "recording.privacy_hint.store"
+            if not app_service.automatic_mood_enabled
+            else (
+                "recording.privacy_hint.protected"
+                if get_active_protected_preferences() is not None
+                else "recording.privacy_hint"
+            )
         ),
         wraplength=560,
         justify="left",

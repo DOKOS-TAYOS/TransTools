@@ -92,6 +92,7 @@ def run_protected_app_session(
     *,
     contacts_path: Path,
     expected_selection: ProtectedSnapshot | None = None,
+    automatic_mood_enabled: bool = True,
 ) -> None:
     """Construct an explicit service inside the authenticated activity lease.
 
@@ -111,7 +112,11 @@ def run_protected_app_session(
     with session as repository:
         from core.service import AppService
 
-        service = AppService(repository=repository, contacts_path=contacts_path)
+        service = AppService(
+            repository=repository,
+            contacts_path=contacts_path,
+            automatic_mood_enabled=automatic_mood_enabled,
+        )
         run(service)
 
 
@@ -129,6 +134,7 @@ def run_bounded_protected_app_session(
     contacts_path: Path,
     preferences_store: ProtectedPreferencesStore,
     expected_selection: ProtectedSnapshot | None = None,
+    automatic_mood_enabled: bool = True,
 ) -> ProtectedSessionOutcome:
     """Inactive entry boundary for one explicitly selected protected lifetime.
 
@@ -153,7 +159,11 @@ def run_bounded_protected_app_session(
         snapshot = preferences_store.load()
         with protected_runtime_preferences(snapshot.preferences):
             run_protected_app_session(
-                selection, run, contacts_path=contacts_path, expected_selection=expected_selection,
+                selection,
+                run,
+                contacts_path=contacts_path,
+                expected_selection=expected_selection,
+                automatic_mood_enabled=automatic_mood_enabled,
             )
     except BaseException:
         return ProtectedSessionOutcome.FAILED

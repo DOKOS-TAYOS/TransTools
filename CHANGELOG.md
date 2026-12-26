@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - Pending release
+
 ### Added
 
 - Password-protected portable full-profile backups with authenticated encryption and fixed scrypt parameters, masked password confirmation, authenticated restore and explicit legacy-folder import. Local active profile encryption remains a separate requirement.
@@ -16,9 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Confirm microphone activation for each recording and offer separate opt-in choices for local analysis/history and WAV retention. WAV-only mode does not analyze or create a history entry. Explain limits of local encryption and acoustic mood indicators before recording, and allow a nickname in onboarding.
 - Disable audio retention and persistent diagnostic logs by default for new configurations. Preserve explicitly configured values, including an empty `LOG_FILE` when saving settings.
 - Reopened development for privacy hardening and Microsoft Store preparation.
+- Prefer conventional CPython 3.14 for fresh local setup, preserve existing
+  environments and Python 3.12 compatibility, and exercise both runtimes in CI.
+- Use SPDX MIT package metadata and explicit license/notice files. Check runtime
+  requirement parity and dependency consistency and keep audits blocking in CI.
+- Avoid redundant branch-push CI when a pull request already exercises the change;
+  keep default-branch, tag and manual runs. Use the modern Windows reserved-path
+  API on Python 3.13+ while retaining the Python 3.12 fallback.
+- Update the XlsxWriter runtime and Ruff development dependency minimums.
+- The protected Windows Store entry asks for explicit consent before opening the profile and uses acoustic-only voice analysis; the conventional entry keeps its existing functionality.
+- Clarify that medication reminders report scheduled dates without a recorded dose, not advice about taking medication.
 
 ### Fixed
 
+- Preserve access errors when inspecting protected and legacy profile state on Python 3.14.
 - Do not persist medication dose or frequency entered in onboarding when the optional medication setup is unchecked.
 - Delete legacy single-file profile history and report audio-directory deletion failures instead of silently reporting success.
 - Replaced tkcalendar with native Tkinter date inputs and a monthly activity calendar, retaining ISO dates, optional blank values, Spanish/English navigation, and date-selection updates. Removed the GPL dependency and corrected its historical license attribution.
