@@ -28,13 +28,21 @@ class _UnusedProtector:
 
 def _deny_metadata(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
     original_stat = Path.stat
+    original_lstat = Path.lstat
 
     def denied_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
         if self == target:
             raise PermissionError("synthetic metadata access denial")
         return original_stat(self, *args, **kwargs)
 
+    def denied_lstat(self: Path) -> os.stat_result:
+        if self == target:
+            raise PermissionError("synthetic metadata access denial")
+        return original_lstat(self)
+
     monkeypatch.setattr(Path, "stat", denied_stat)
+    # Python 3.14 uses os.lstat directly instead of delegating to Path.stat.
+    monkeypatch.setattr(Path, "lstat", denied_lstat)
     # Emulate the CPython 3.14 predicate behavior on the current 3.12 test host.
     for name in ("exists", "is_symlink", "is_junction", "is_file", "is_dir"):
         method = getattr(Path, name)
