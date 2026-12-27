@@ -271,7 +271,7 @@ def build_config_values_to_save(
         record_duration_sec,
         minimum=5,
         maximum=60,
-        default=10,
+        default=5,
     )
     values["LOG_LEVEL"] = log_level.strip().upper() or "INFO"
     values["UI_THEME_MODE"] = _normalize_theme_mode(ui_theme_mode)
