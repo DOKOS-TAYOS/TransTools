@@ -110,6 +110,8 @@ def _render_pdf(
     doc = SimpleDocTemplate(
         str(destination) if isinstance(destination, Path) else destination, pagesize=A4,
     )
+    # SimpleDocTemplate uses 6-point padding on each side of its frame.
+    content_width = doc.width - 12
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "TitleCustom",
@@ -126,15 +128,19 @@ def _render_pdf(
     story.append(Spacer(1, 12))
 
     story.append(Paragraph(t("export.pdf.section_voice"), styles["Heading3"]))
-    story.extend(_table_or_empty_message(weekly, max_rows=8, section="voice"))
+    story.extend(_table_or_empty_message(weekly, max_rows=8, section="voice", width=content_width))
     story.append(Spacer(1, 10))
 
     story.append(Paragraph(t("export.pdf.section_medication"), styles["Heading3"]))
-    story.extend(_table_or_empty_message(medication, max_rows=10, section="medication"))
+    story.extend(
+        _table_or_empty_message(medication, max_rows=10, section="medication", width=content_width)
+    )
     story.append(Spacer(1, 10))
 
     story.append(Paragraph(t("export.pdf.section_visits"), styles["Heading3"]))
-    story.extend(_table_or_empty_message(visits, max_rows=10, section="visits"))
+    story.extend(
+        _table_or_empty_message(visits, max_rows=10, section="visits", width=content_width)
+    )
 
     story.append(Spacer(1, 14))
     story.append(Paragraph(t("export.pdf.section_chart"), styles["Heading3"]))
@@ -142,7 +148,7 @@ def _render_pdf(
     if chart_img is not None:
         from reportlab.platypus import Image as RlImage
 
-        story.append(RlImage(chart_img, width=450, height=240))
+        story.append(RlImage(chart_img, width=content_width, height=content_width * 240 / 450))
     else:
         story.append(Paragraph(t("export.table.no_data"), styles["Italic"]))
 
@@ -214,11 +220,11 @@ def _prepare_pdf_table(frame: pd.DataFrame, section: str) -> pd.DataFrame:
 
 
 def _table_or_empty_message(
-    frame: pd.DataFrame, max_rows: int, section: str = "generic"
+    frame: pd.DataFrame, max_rows: int, section: str, *, width: float,
 ) -> list[Any]:
     """Build reportlab elements for a dataframe section."""
     from reportlab.lib import colors
-    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.platypus import Paragraph, Table, TableStyle
 
     styles = getSampleStyleSheet()
@@ -226,9 +232,34 @@ def _table_or_empty_message(
         return [Paragraph(t("export.table.no_data"), styles["Italic"])]
 
     subset = _prepare_pdf_table(frame.head(max_rows), section)
-    cols = list(subset.columns)
-    data = [cols] + subset.astype(str).values.tolist()
-    table = Table(data, repeatRows=1)
+    cols = [str(column) for column in subset.columns]
+    values = subset.astype(str).values.tolist()
+    # Cap the influence of long cells on width, then wrap all text within
+    # the printable frame. Notes may span multiple pages; never truncate them.
+    weights = [
+        max(8, min(32, max(len(col), *(len(record[index]) for record in values))))
+        for index, col in enumerate(cols)
+    ]
+    total_weight = sum(weights)
+    col_widths = [width * weight / total_weight for weight in weights]
+    cell_style = ParagraphStyle(
+        "ReportCell", parent=styles["Normal"], fontName="Helvetica",
+        fontSize=8, leading=10, splitLongWords=True,
+    )
+    header_style = ParagraphStyle(
+        "ReportHeader", parent=cell_style, fontName="Helvetica-Bold",
+        textColor=colors.HexColor("#1f3d52"),
+    )
+
+    def literal_cell(value: str, style: ParagraphStyle) -> Paragraph:
+        # ReportLab interprets Paragraph markup: escape every user value,
+        # retaining only our own line-break markers.
+        text = escape(value.replace("\r\n", "\n").replace("\r", "\n"))
+        return Paragraph(text.replace("\n", "<br/>"), style)
+
+    data = [[literal_cell(column, header_style) for column in cols]]
+    data.extend([literal_cell(value, cell_style) for value in record] for record in values)
+    table = Table(data, colWidths=col_widths, repeatRows=1, splitByRow=1, splitInRow=1)
     table.setStyle(
         TableStyle(
             [
@@ -237,6 +268,9 @@ def _table_or_empty_message(
                 ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                 ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
             ]
         )
     )

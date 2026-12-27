@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -136,6 +137,37 @@ def test_reviewed_export_renders_only_confirmed_file(
         with pytest.raises(DataStoreError, match="already exists"):
             export_readable(service, plan, confirmed=True)
         assert destination.read_bytes() == data
+
+
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_pdf_long_note_wraps_and_paginates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str,
+) -> None:
+    from reportlab import rl_config
+
+    # Inspect literal text in uncompressed PDF streams without a new dependency.
+    monkeypatch.setattr(rl_config, "pageCompression", 0)
+    tokens = [f"NOTE{index:04d}" for index in range(200)]
+    note = separator.join(f"{token} café <b>x</b> & texto" for token in tokens)
+    note += ' <link href="https://example.invalid">literal</link>'
+    with _service(tmp_path) as (selection, service):
+        service.add_medication_record(_START, False, None, "synthetic", note)
+        before = {
+            path.relative_to(selection.root): path.read_bytes()
+            for path in selection.root.rglob("*.ttstate")
+        }
+        destination = tmp_path / "long-note.pdf"
+        export_readable(service, _review(service, destination, "pdf"), confirmed=True)
+
+        data = destination.read_bytes()
+        assert data.startswith(b"%PDF-")
+        assert len(re.findall(rb"/Type\s*/Page\b", data)) >= 2
+        assert all(token.encode("ascii") in data for token in tokens)
+        assert b"/Subtype /Link" not in data
+        assert before == {
+            path.relative_to(selection.root): path.read_bytes()
+            for path in selection.root.rglob("*.ttstate")
+        }
 
 
 def test_cancellation_and_stale_review_never_build_frames(

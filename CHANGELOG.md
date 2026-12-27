@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Wrap and paginate long notes in PDF tables without interpreting user text as markup.
 - Treat Windows shortcut paths as data during setup, including paths with spaces,
   apostrophes, and other special characters.
 - Preserve access errors when inspecting protected and legacy profile state on Python 3.14.
