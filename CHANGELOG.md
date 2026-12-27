@@ -26,11 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep default-branch, tag and manual runs. Use the modern Windows reserved-path
   API on Python 3.13+ while retaining the Python 3.12 fallback.
 - Update the XlsxWriter runtime and Ruff development dependency minimums.
+- Limit routine Dependabot updates to major versions while retaining security updates.
 - The protected Windows Store entry asks for explicit consent before opening the profile and uses acoustic-only voice analysis; the conventional entry keeps its existing functionality.
 - Clarify that medication reminders report scheduled dates without a recorded dose, not advice about taking medication.
 
 ### Fixed
 
+- Treat Windows shortcut paths as data during setup, including paths with spaces,
+  apostrophes, and other special characters.
 - Preserve access errors when inspecting protected and legacy profile state on Python 3.14.
 - Do not persist medication dose or frequency entered in onboarding when the optional medication setup is unchecked.
 - Delete legacy single-file profile history and report audio-directory deletion failures instead of silently reporting success.
