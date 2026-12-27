@@ -91,7 +91,7 @@ def build_menu_sections() -> tuple[MenuSectionSpec, ...]:
         {
             "title_key": "menu.section_support",
             "description_key": "menu.section_support_desc",
-            "columns": 1,
+            "columns": 2,
             "items": (
                 {
                     "action_key": "companion",
@@ -141,6 +141,7 @@ def _create_section_card(
     title: str,
     description: str,
     columns: int,
+    description_wraplength: int,
     items: tuple[MenuActionSpec, ...],
     callbacks: dict[str, Callable[[], None]],
 ) -> ttk.Frame:
@@ -152,7 +153,7 @@ def _create_section_card(
         text=description,
         style="CardMuted.TLabel",
         justify="left",
-        wraplength=420 if columns == 1 else 340,
+        wraplength=description_wraplength,
     )
 
     header.grid(column=0, row=0, columnspan=columns, sticky="w")
@@ -248,19 +249,12 @@ def _populate_main_menu(
         )
         current_hero_row += 1
 
-    ttk.Label(
-        hero_frame,
-        text=t("menu.welcome"),
-        style="HeroSubtitle.TLabel",
-        justify="center",
-        wraplength=720,
-    ).grid(column=0, row=current_hero_row, sticky="ew", pady=(6, 8))
-    current_hero_row += 1
-
-    ttk.Label(hero_frame, text=f"v{__version__}", style="HeroMeta.TLabel").grid(
-        column=0,
-        row=current_hero_row,
-        sticky="n",
+    hero_meta = tk.Frame(hero_frame, bg=palette.hero_bg, bd=0)
+    hero_meta.grid(column=0, row=current_hero_row, sticky="n", pady=(6, 0))
+    ttk.Label(hero_meta, text=t("menu.welcome"), style="HeroMeta.TLabel").pack(side="left")
+    ttk.Label(hero_meta, text=f"v{__version__}", style="HeroMeta.TLabel").pack(
+        side="left",
+        padx=(12, 0),
     )
 
     callbacks: dict[str, Callable[[], None]] = {
@@ -277,7 +271,7 @@ def _populate_main_menu(
     }
 
     if dashboard_summary_provider is not None:
-        summary_card = ttk.Frame(main_frame, style="Card.TFrame", padding=18)
+        summary_card = ttk.Frame(main_frame, style="Card.TFrame", padding=(10, 8))
         summary_card.grid(column=0, row=1, columnspan=2, sticky="ew", pady=(0, pad + 2))
         summary_card.columnconfigure(0, weight=1)
         summary_card.columnconfigure(1, weight=0)
@@ -332,17 +326,16 @@ def _populate_main_menu(
         _apply_summary_visibility()
 
     sections = build_menu_sections()
-    section_positions = (
-        (0, 2, 1),
-        (1, 2, 1),
-        (0, 3, 2),
-    )
-    for section, (column, row, span) in zip(sections, section_positions, strict=True):
+    section_positions = ((0, 2, 1), (1, 2, 1))
+    for index, (section, (column, row, span)) in enumerate(
+        zip(sections[:2], section_positions, strict=True),
+    ):
         section_card = _create_section_card(
             main_frame,
             title=t(section["title_key"]),
             description=t(section["description_key"]),
             columns=section["columns"],
+            description_wraplength=460 if index == 0 else 540,
             items=section["items"],
             callbacks=callbacks,
         )
@@ -357,9 +350,25 @@ def _populate_main_menu(
         if column == 1:
             section_card.grid_configure(padx=(pad // 2, 0))
 
-    ttk.Frame(main_frame, style="App.TFrame", height=6).grid(column=0, row=4, columnspan=2)
-    menu.minsize(900, 660)
-    place_window_centered(menu, width=980, height=820)
+    settings_section = sections[2]
+    for column, item in enumerate(settings_section["items"]):
+        ttk.Button(
+            main_frame,
+            text=t(item["label_key"]),
+            command=callbacks[item["action_key"]],
+            style=item["style"],
+        ).grid(
+            column=column,
+            row=3,
+            sticky="ew",
+            padx=(0, pad // 2) if column == 0 else (pad // 2, 0),
+            pady=(0, pad),
+        )
+
+    menu.update_idletasks()
+    requested_height = main_frame.winfo_reqheight() + 24
+    menu.minsize(900, requested_height)
+    place_window_centered(menu, width=1140, height=requested_height)
 
 
 def _warn_recording_busy(menu: Tk) -> None:

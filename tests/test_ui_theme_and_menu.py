@@ -305,7 +305,7 @@ def test_build_menu_sections_groups_actions_by_priority() -> None:
         "menu.config",
         "menu.exit",
     )
-    assert tuple(section["columns"] for section in sections) == (2, 1, 2)
+    assert tuple(section["columns"] for section in sections) == (2, 2, 2)
 
 
 def test_main_menu_keeps_companion_entry_only_in_support_section() -> None:
