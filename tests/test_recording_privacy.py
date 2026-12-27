@@ -64,6 +64,30 @@ def test_recording_confirmation_defaults_to_no_and_propagates_refusal() -> None:
         assert confirm.call_args.kwargs["parent"] is parent
 
 
+@pytest.mark.parametrize(
+    ("help_mode", "privacy_key"),
+    [
+        ("standard", "recording.privacy_hint"),
+        ("protected", "recording.privacy_hint.protected"),
+        ("store", "recording.privacy_hint.store"),
+    ],
+)
+def test_recording_confirmation_discloses_mode_privacy_limits(
+    help_mode: str, privacy_key: str
+) -> None:
+    parent = MagicMock(spec=Toplevel)
+    with (
+        patch.object(recording_dialog, "t", side_effect=lambda key, **_kwargs: key),
+        patch.object(recording_dialog.messagebox, "askyesno", return_value=False) as confirm,
+    ):
+        assert not recording_dialog._confirm_recording(
+            parent, save_history=True, save_audio=False, help_mode=help_mode
+        )
+        assert confirm.call_args.args[1] == f"recording.confirm_body\n\n{privacy_key}"
+        assert confirm.call_args.kwargs["default"] == "no"
+        assert confirm.call_args.kwargs["parent"] is parent
+
+
 def test_recording_confirmation_skips_dialog_without_retention() -> None:
     parent = MagicMock(spec=Toplevel)
     with patch.object(recording_dialog.messagebox, "askyesno") as confirm:

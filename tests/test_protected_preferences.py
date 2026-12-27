@@ -25,17 +25,27 @@ def test_preferences_defaults_roundtrip_and_stale_refusal(tmp_path: Path) -> Non
     baseline = store.load()
     assert baseline.preferences == ProtectedPreferences()
     assert not baseline.preferences.save_audio
+    assert baseline.preferences.record_duration_sec == 5
     assert baseline.revision is None
     assert not store.path.exists()
     desired = ProtectedPreferences(
-        language="en", theme_mode="light", font_size=20, save_audio=True, record_duration_sec=25,
+        language="en",
+        theme_mode="light",
+        font_size=20,
+        save_audio=True,
+        record_duration_sec=25,
     )
     saved = store.save(baseline, desired)
     assert saved.preferences == desired
     assert saved.revision is not None
     assert store.load() == saved
     assert set(json.loads(store.path.read_bytes())) == {
-        "format", "language", "theme_mode", "font_size", "save_audio", "record_duration_sec",
+        "format",
+        "language",
+        "theme_mode",
+        "font_size",
+        "save_audio",
+        "record_duration_sec",
     }
     before = store.path.read_bytes()
     with pytest.raises(DataStoreError, match="changed"):
@@ -85,7 +95,8 @@ def test_malformed_or_foreign_preferences_preserved(tmp_path: Path, payload: byt
 
 
 def test_atomic_replace_failure_preserves_previous_preferences(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ProtectedPreferencesStore(tmp_path)
     saved = store.save(store.load(), ProtectedPreferences())
@@ -137,11 +148,19 @@ def test_nonregular_preferences_file_refused(tmp_path: Path) -> None:
 
 def test_protected_form_validates_without_clamping() -> None:
     assert dialog.build_protected_preferences(
-        language="en", theme_mode="dark", font_size="18", save_audio=False, duration="12",
+        language="en",
+        theme_mode="dark",
+        font_size="18",
+        save_audio=False,
+        duration="12",
     ) == ProtectedPreferences(language="en", font_size=18, record_duration_sec=12)
     with pytest.raises(DataStoreError):
         dialog.build_protected_preferences(
-            language="en", theme_mode="dark", font_size="999", save_audio=False, duration="12",
+            language="en",
+            theme_mode="dark",
+            font_size="999",
+            save_audio=False,
+            duration="12",
         )
 
 

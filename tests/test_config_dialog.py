@@ -105,7 +105,7 @@ def test_build_config_values_to_save_tolerates_invalid_tk_numeric_values() -> No
         ui_font_size=_BrokenTkInt(),
     )
 
-    assert values["RECORD_DURATION_SEC"] == "10"
+    assert values["RECORD_DURATION_SEC"] == "5"
     assert values["UI_FONT_SIZE"] == "16"
 
 

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Limit routine Dependabot updates to major versions while retaining security updates.
 - The protected Windows Store entry asks for explicit consent before opening the profile and uses acoustic-only voice analysis; the conventional entry keeps its existing functionality.
 - Clarify that medication reminders report scheduled dates without a recorded dose, not advice about taking medication.
+- Redesign the profile selector, main menu and voice recording dialog for clearer two-column controls, compact summaries and context-specific help. Require a retention choice before recording and default new configurations to five seconds, preserving existing preferences. Keep mode-specific privacy limitations in the microphone confirmation.
 
 ### Fixed
 

@@ -109,7 +109,7 @@ ENV_SCHEMA: list[dict[str, Any]] = [
     {"key": "UI_FONT_SIZE", "default": 16, "cast_type": int},
     {"key": "FILE_OUTPUT_DIR", "default": "output", "cast_type": str},
     {"key": "SAVE_AUDIO", "default": False, "cast_type": bool},
-    {"key": "RECORD_DURATION_SEC", "default": 10, "cast_type": int},
+    {"key": "RECORD_DURATION_SEC", "default": 5, "cast_type": int},
     {
         "key": "LOG_LEVEL",
         "default": "INFO",

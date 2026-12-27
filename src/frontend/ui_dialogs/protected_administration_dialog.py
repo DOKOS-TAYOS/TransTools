@@ -33,7 +33,8 @@ _MAPPING = _STAGEABLE | {SelectionCondition.HISTORY_AMBIGUOUS}
 
 
 def show_store_administration(
-    selection: ProtectedProfileSelection, preferences: ProtectedPreferencesStore,
+    selection: ProtectedProfileSelection,
+    preferences: ProtectedPreferencesStore,
 ) -> ProtectedSnapshot | None:
     """Return exact selector review only for deliberate open, after destroying the root.
 
@@ -73,28 +74,62 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
         root.report_callback_exception = callback_error
         prepare_ttk_window(root)
         root.title(t("store.title"))
-        root.minsize(620, 360)
-        root.geometry("740x580")
+        root.minsize(820, 620)
+        root.geometry("900x720")
         container, _, content = create_scrollable_content(root, get_surface_palette().panel_bg)
         container.pack(fill="both", expand=True)
         body = ttk.Frame(content, padding=18)
         body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
-        ttk.Label(body, text=t("store.title"), style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w",
+        body.columnconfigure(0, weight=1, uniform="store-actions")
+        body.columnconfigure(1, weight=1, uniform="store-actions")
+        palette = get_surface_palette()
+        style = ttk.Style(root)
+        style.configure(
+            "StoreAction.TButton",
+            background=palette.panel_raised_bg,
+            foreground=palette.hero_fg,
         )
-        ttk.Label(body, text=t("store.intro"), wraplength=590, justify="left").grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(5, 10),
+        style.map(
+            "StoreAction.TButton",
+            background=[("disabled", palette.panel_bg), ("active", palette.panel_highlight)],
+            foreground=[("disabled", palette.subtle_fg)],
+        )
+        ttk.Label(body, text=t("store.title"), style="CardTitle.TLabel").grid(
+            row=0,
+            column=0,
+            columnspan=2,
+            sticky="w",
+        )
+        ttk.Label(body, text=t("store.intro"), wraplength=800, justify="left").grid(
+            row=1,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(5, 10),
         )
         status = StringVar(master=root)
-        ttk.Label(body, textvariable=status, wraplength=590, justify="left").grid(
-            row=2, column=0, columnspan=2, sticky="ew",
+        ttk.Label(body, textvariable=status, wraplength=800, justify="left").grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
         )
         target = StringVar(master=root)
-        combo = ttk.Combobox(body, textvariable=target, state="readonly", width=39)
-        ttk.Label(body, text=t("store.slot")).grid(row=3, column=0, sticky="w", pady=6)
+        combo = ttk.Combobox(body, textvariable=target, state="readonly", width=48)
+        ttk.Label(body, text=t("store.slot")).grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=6,
+        )
         combo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Label(
+            body,
+            text=t("store.selection_hint"),
+            wraplength=800,
+            justify="left",
+        ).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 8))
         buttons: dict[str, ttk.Button] = {}
 
         def chosen() -> UUID:
@@ -105,7 +140,10 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
 
         def confirm(key: str, **details: str) -> bool:
             return messagebox.askyesno(
-                t("store.title"), t(key, **details), default=messagebox.NO, parent=root,
+                t("store.title"),
+                t(key, **details),
+                default=messagebox.NO,
+                parent=root,
             )
 
         def notice(key: str, **details: str) -> None:
@@ -115,7 +153,8 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
             value = simpledialog.askstring(
                 t("store.title"),
                 t("store.password_new" if new else "store.password_restore"),
-                show="*", parent=root,
+                show="*",
+                parent=root,
             )
             if value is None:
                 return None
@@ -124,7 +163,10 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
                     notice("store.password_length")
                     return None
                 second = simpledialog.askstring(
-                    t("store.title"), t("store.password_repeat"), show="*", parent=root,
+                    t("store.title"),
+                    t("store.password_repeat"),
+                    show="*",
+                    parent=root,
                 )
                 if second != value:
                     notice("store.password_mismatch")
@@ -176,22 +218,28 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
 
         def backup() -> None:
             destination = filedialog.asksaveasfilename(
-                parent=root, title=t("store.backup"),
-                defaultextension=".ttbackup", filetypes=[("TransTools", "*.ttbackup")],
+                parent=root,
+                title=t("store.backup"),
+                defaultextension=".ttbackup",
+                filetypes=[("TransTools", "*.ttbackup")],
             )
             if not destination:
                 return
             plan = registry.review_selected_backup(Path(destination))
             secret = password(new=True)
             if secret is not None and confirm(
-                "store.confirm_backup", slot=plan.stage.slot_id.hex, path=str(plan.destination),
+                "store.confirm_backup",
+                slot=plan.stage.slot_id.hex,
+                path=str(plan.destination),
             ):
                 registry.backup_selected(plan, secret, confirmed=True)
                 notice("store.backup_done")
 
         def restore() -> None:
             source = filedialog.askopenfilename(
-                parent=root, title=t("store.restore"), filetypes=[("TransTools", "*.ttbackup")],
+                parent=root,
+                title=t("store.restore"),
+                filetypes=[("TransTools", "*.ttbackup")],
             )
             if not source:
                 return
@@ -223,20 +271,25 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
             slot = uuid4()
             plan = admin.review_import(ImportKind.LEGACY, Path(source), slot)
             if confirm(
-                "store.confirm_legacy", slot=slot.hex, path=source, count=str(plan.unresolved),
+                "store.confirm_legacy",
+                slot=slot.hex,
+                path=source,
+                count=str(plan.unresolved),
             ):
                 staged = admin.stage_import(plan, confirmed=True)
                 refresh(staged.slot_id)
                 notice(
                     "store.staged_legacy" if not staged.ready else "store.staged",
-                    slot=slot.hex, count=str(staged.unresolved_references),
+                    slot=slot.hex,
+                    count=str(staged.unresolved_references),
                 )
 
         def select() -> None:
             slot = chosen()
             review = admin.review_selection(slot)
             if confirm(
-                "store.confirm_select." + review.condition.value, slot=slot.hex,
+                "store.confirm_select." + review.condition.value,
+                slot=slot.hex,
             ):
                 admin.select(review, confirmed=True)
                 refresh(slot)
@@ -255,7 +308,9 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
                 notice("store.no_mapping")
                 return
             if confirm(
-                "store.confirm_mapping", slot=slot.hex, count=str(mappings),
+                "store.confirm_mapping",
+                slot=slot.hex,
+                count=str(mappings),
                 remaining=str(plan.mapping.unresolved_count),
             ):
                 staged = admin.map_legacy_audio(plan, confirmed=True)
@@ -308,20 +363,37 @@ def _show_administration(admin: ProtectedAdministration) -> ProtectedSnapshot | 
                 root.quit()
 
         actions = [
-            ("open", open_app), ("blank", blank),
-            ("restore", restore), ("legacy", legacy),
-            ("select", select), ("map", map_audio),
-            ("orphans", recover_orphans), ("backup", backup), ("delete", delete),
+            ("open", open_app),
+            ("select", select),
+            ("blank", blank),
+            ("restore", restore),
+            ("legacy", legacy),
+            ("backup", backup),
+            ("map", map_audio),
+            ("orphans", recover_orphans),
+            ("delete", delete),
         ]
         for index, (key, action) in enumerate(actions):
             button = ttk.Button(
-                body, text=t("store." + key),
+                body,
+                text=t("store." + key),
                 command=lambda action=action: guarded(action),
+                style="StoreAction.TButton",
             )
-            button.grid(row=5 + index, column=0, columnspan=2, sticky="ew", pady=4)
+            button.grid(
+                row=6 + index // 2,
+                column=index % 2,
+                sticky="ew",
+                padx=4,
+                pady=4,
+            )
             buttons[key] = button
-        ttk.Button(body, text=t("menu.close"), command=close).grid(
-            row=14, column=0, columnspan=2, sticky="ew", pady=(10, 0),
+        ttk.Button(body, text=t("menu.close"), command=close, style="StoreAction.TButton").grid(
+            row=6 + (len(actions) + 1) // 2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(10, 0),
         )
         combo.bind("<<ComboboxSelected>>", lambda _event: guarded(refresh))
         root.protocol("WM_DELETE_WINDOW", close)

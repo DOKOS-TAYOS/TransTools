@@ -34,13 +34,16 @@ class ProtectedPreferences:
     theme_mode: str = "dark"
     font_size: int = 16
     save_audio: bool = False
-    record_duration_sec: int = 10
+    record_duration_sec: int = 5
 
     def __post_init__(self) -> None:
         if (
-            type(self.language) is not str or self.language not in SUPPORTED_LANGUAGE_CODES
-            or type(self.theme_mode) is not str or self.theme_mode not in ("dark", "light")
-            or type(self.font_size) is not int or not 8 <= self.font_size <= 72
+            type(self.language) is not str
+            or self.language not in SUPPORTED_LANGUAGE_CODES
+            or type(self.theme_mode) is not str
+            or self.theme_mode not in ("dark", "light")
+            or type(self.font_size) is not int
+            or not 8 <= self.font_size <= 72
             or type(self.save_audio) is not bool
             or type(self.record_duration_sec) is not int
             or not 5 <= self.record_duration_sec <= 60
@@ -87,7 +90,8 @@ def _decode(data: bytes) -> ProtectedPreferences:
             raise ValueError("Too large")
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
         if (
-            not isinstance(value, dict) or set(value) != {*_FIELDS, "format"}
+            not isinstance(value, dict)
+            or set(value) != {*_FIELDS, "format"}
             or value.pop("format") != _FORMAT
         ):
             raise ValueError("Invalid preferences schema")
@@ -131,7 +135,9 @@ class ProtectedPreferencesStore:
             raise DataStoreError("Application preferences could not be read.") from None
 
     def save(
-        self, expected: PreferenceSnapshot, preferences: ProtectedPreferences,
+        self,
+        expected: PreferenceSnapshot,
+        preferences: ProtectedPreferences,
     ) -> PreferenceSnapshot:
         """Save exactly the allowlisted preferences, refusing stale/invalid state."""
         if type(preferences) is not ProtectedPreferences:
@@ -142,7 +148,10 @@ class ProtectedPreferencesStore:
         temp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
-                dir=self.directory, prefix=".preferences-", suffix=".tmp", delete=False,
+                dir=self.directory,
+                prefix=".preferences-",
+                suffix=".tmp",
+                delete=False,
             ) as stream:
                 temp_path = Path(stream.name)
                 stream.write(data)
