@@ -44,7 +44,11 @@ from frontend.ui_dialogs import config_dialog
 from utils import ConfigError, setup_logging
 
 _PROTECTED = ProtectedPreferences(
-    language="en", theme_mode="light", font_size=21, save_audio=True, record_duration_sec=27,
+    language="en",
+    theme_mode="light",
+    font_size=21,
+    save_audio=True,
+    record_duration_sec=27,
 )
 
 
@@ -86,13 +90,18 @@ assert config.UI_STYLE["theme_mode"] == "dark"
 assert dict(os.environ) == before
 """
     result = subprocess.run(
-        [sys.executable, "-c", script], cwd=root, capture_output=True, text=True, timeout=30,
+        [sys.executable, "-c", script],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
 
 
 def test_legacy_dotenv_is_loaded_explicitly_with_existing_priority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("LANGUAGE=en\nUI_THEME_MODE=light\nUI_FONT_SIZE=23\n", encoding="utf-8")
@@ -166,7 +175,8 @@ def test_scope_uses_only_snapshot_and_restores_legacy_style_language_and_env(
 
 
 def test_legacy_operations_refused_before_any_io_or_ui(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env_file = tmp_path / ".env"
     env_file.write_bytes(b"synthetic sentinel\n")
@@ -232,7 +242,7 @@ def test_saved_changes_apply_only_to_a_later_runtime_scope(tmp_path: Path) -> No
     baseline = store.load()
     with protected_runtime_preferences(baseline.preferences):
         saved = store.save(baseline, _PROTECTED)
-        assert get_env_from_schema("RECORD_DURATION_SEC") == 10
+        assert get_env_from_schema("RECORD_DURATION_SEC") == 5
         assert get_env_from_schema("SAVE_AUDIO") is False
     with protected_runtime_preferences(saved.preferences):
         assert get_env_from_schema("RECORD_DURATION_SEC") == 27

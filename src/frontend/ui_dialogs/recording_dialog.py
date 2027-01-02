@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import tkinter as tk
 from collections.abc import Callable
 from datetime import date, datetime
 from io import BytesIO
@@ -27,6 +28,44 @@ from i18n import t
 from utils import DataStoreError
 
 RECORDING_SYMBOL = "\u25cf"  # ● (black circle, typical recording indicator)
+
+
+def _bind_hover_help(widget: tk.Misc, parent: Toplevel, text: str) -> None:
+    """Show a small explanatory popup while a help control is hovered or focused."""
+    tooltip: Toplevel | None = None
+
+    def show(_event: object | None = None) -> None:
+        nonlocal tooltip
+        if tooltip is not None and tooltip.winfo_exists():
+            return
+        tooltip = Toplevel(parent)
+        tooltip.wm_overrideredirect(True)
+        frame = ttk.Frame(tooltip, style="Card.TFrame", padding=8)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=text,
+            style="CardMuted.TLabel",
+            justify="left",
+            wraplength=360,
+        ).pack(fill="both", expand=True)
+        x = widget.winfo_rootx()
+        y = widget.winfo_rooty() + widget.winfo_height() + 4
+        tooltip.wm_geometry(f"+{x}+{y}")
+
+    def hide(_event: object | None = None) -> None:
+        nonlocal tooltip
+        if tooltip is not None:
+            try:
+                tooltip.destroy()
+            except tk.TclError:
+                pass
+            tooltip = None
+
+    widget.bind("<Enter>", show, add="+")
+    widget.bind("<Leave>", hide, add="+")
+    widget.bind("<FocusIn>", show, add="+")
+    widget.bind("<FocusOut>", hide, add="+")
 
 
 def _save_audio(audio_data, sample_rate: int, enabled: bool) -> str:
@@ -73,17 +112,25 @@ def _collect_record_form_state(
     return today or date.today(), should_save_audio
 
 
-def _confirm_recording(parent: Toplevel, *, save_history: bool, save_audio: bool) -> bool:
-    """Ask before activating the microphone with the selected retention choices."""
+def _confirm_recording(
+    parent: Toplevel, *, save_history: bool, save_audio: bool, help_mode: str = "standard"
+) -> bool:
+    """Ask before activating the microphone and show the applicable privacy limits."""
     if not (save_history or save_audio):
         return False
+    privacy_key = {
+        "standard": "recording.privacy_hint",
+        "protected": "recording.privacy_hint.protected",
+        "store": "recording.privacy_hint.store",
+    }[help_mode]
+    body = t(
+        "recording.confirm_body",
+        history=t("recording.choice_yes" if save_history else "recording.choice_no"),
+        audio=t("recording.choice_yes" if save_audio else "recording.choice_no"),
+    )
     return messagebox.askyesno(
         t("recording.confirm_title"),
-        t(
-            "recording.confirm_body",
-            history=t("recording.choice_yes" if save_history else "recording.choice_no"),
-            audio=t("recording.choice_yes" if save_audio else "recording.choice_no"),
-        ),
+        f"{body}\n\n{t(privacy_key)}",
         parent=parent,
         default="no",
     )
@@ -101,7 +148,12 @@ def _process_recorded_audio(
     """Analyze and persist only the information selected before recording."""
     if not (save_history or save_audio):
         return ""
-    result: VoiceAnalysisResult | None = analyze_audio(audio, sample_rate) if save_history else None
+    result: VoiceAnalysisResult | None = None
+    if save_history:
+        if isinstance(app_service, AppService) and not app_service.automatic_mood_enabled:
+            result = analyze_audio(audio, sample_rate, estimate_mood=False)
+        else:
+            result = analyze_audio(audio, sample_rate)
     if save_audio and isinstance(app_service, AppService) and app_service.uses_protected_storage:
         return app_service.add_protected_recording(
             target_date=target_date,
@@ -137,6 +189,12 @@ def show_recording_dialog(parent, app_service=None) -> None:
     save_audio_var = BooleanVar(value=save_audio_default)
     save_history_var = BooleanVar(value=False)
     current_day_iso = date.today().isoformat()
+    if not app_service.automatic_mood_enabled:
+        help_mode = "store"
+    elif get_active_protected_preferences() is not None:
+        help_mode = "protected"
+    else:
+        help_mode = "standard"
 
     main_frame = ttk.Frame(dlg, padding=UI_STYLE["padding"])
 
@@ -146,17 +204,35 @@ def show_recording_dialog(parent, app_service=None) -> None:
     ttk.Label(ready_frame, textvariable=status_var, wraplength=560).grid(
         column=0, row=0, columnspan=2, pady=4
     )
+    ready_frame.columnconfigure(0, weight=1)
 
-    ttk.Checkbutton(
+    history_option = ttk.Checkbutton(
         ready_frame,
         text=t("recording.save_history_now"),
         variable=save_history_var,
-    ).grid(column=0, row=1, columnspan=2, sticky="w", pady=4)
-    ttk.Checkbutton(
+    )
+    history_option.grid(column=0, row=1, sticky="w", pady=3)
+    history_help = ttk.Button(ready_frame, text="?", width=2, style="Utility.TButton")
+    history_help.grid(column=1, row=1, sticky="e", padx=(6, 0), pady=3)
+    _bind_hover_help(
+        history_help,
+        dlg,
+        t("recording.save_history_help." + help_mode),
+    )
+
+    audio_option = ttk.Checkbutton(
         ready_frame,
         text=t("recording.save_audio_now"),
         variable=save_audio_var,
-    ).grid(column=0, row=2, columnspan=2, sticky="w", pady=4)
+    )
+    audio_option.grid(column=0, row=2, sticky="w", pady=3)
+    audio_help = ttk.Button(ready_frame, text="?", width=2, style="Utility.TButton")
+    audio_help.grid(column=1, row=2, sticky="e", padx=(6, 0), pady=3)
+    _bind_hover_help(
+        audio_help,
+        dlg,
+        t("recording.save_audio_help." + help_mode),
+    )
 
     ttk.Label(
         ready_frame,
@@ -166,31 +242,22 @@ def show_recording_dialog(parent, app_service=None) -> None:
     ).grid(column=0, row=3, columnspan=2, sticky="w", pady=(2, 0))
     ttk.Label(
         ready_frame,
-        text=t("recording.self_mood_separate_hint"),
+        text=t("recording.privacy_compact"),
         wraplength=560,
         justify="left",
     ).grid(column=0, row=4, columnspan=2, sticky="w", pady=(2, 4))
-    ttk.Label(
-        ready_frame,
-        text=t(
-            "recording.privacy_hint.protected"
-            if get_active_protected_preferences() is not None
-            else "recording.privacy_hint"
-        ),
-        wraplength=560,
-        justify="left",
-    ).grid(column=0, row=5, columnspan=2, sticky="w", pady=(2, 4))
 
     record_btn = ttk.Button(
         ready_frame,
         text=t("recording.record"),
         width=UI_STYLE["button_width"],
+        state="disabled",
     )
-    record_btn.grid(column=0, row=6, padx=4, pady=8)
+    record_btn.grid(column=0, row=5, padx=4, pady=8)
     close_btn = ttk.Button(
         ready_frame, text=t("menu.close"), command=dlg.destroy, width=UI_STYLE["button_width"]
     )
-    close_btn.grid(column=1, row=6, padx=4, pady=8)
+    close_btn.grid(column=1, row=5, padx=4, pady=8)
 
     # --- Recording view: only "Grabando" + symbol ---
     recording_frame = ttk.Frame(main_frame)
@@ -264,11 +331,18 @@ def show_recording_dialog(parent, app_service=None) -> None:
 
     is_busy = {"value": False}
 
+    def _update_record_button_state(*_args: object) -> None:
+        enabled = bool(save_history_var.get() or save_audio_var.get()) and not is_busy["value"]
+        record_btn.configure(state="normal" if enabled else "disabled")
+
+    save_history_var.trace_add("write", _update_record_button_state)
+    save_audio_var.trace_add("write", _update_record_button_state)
+    _update_record_button_state()
+
     def _set_busy(value: bool) -> None:
         is_busy["value"] = value
-        btn_state = "disabled" if value else "normal"
-        record_btn.configure(state=btn_state)
-        close_btn.configure(state=btn_state)
+        _update_record_button_state()
+        close_btn.configure(state="disabled" if value else "normal")
 
     def _finish_record(outcome: RecordingOutcome, *, history_saved: bool) -> None:
         _set_busy(False)
@@ -287,8 +361,11 @@ def show_recording_dialog(parent, app_service=None) -> None:
         messagebox.showerror(t(title), t(message), parent=dlg)
 
     def _poll_job(
-        job: RecordingJob, start_time: float, total_sec: int,
-        history_saved: bool, processing_shown: bool = False,
+        job: RecordingJob,
+        start_time: float,
+        total_sec: int,
+        history_saved: bool,
+        processing_shown: bool = False,
     ) -> None:
         if not dlg.winfo_exists():
             return
@@ -324,7 +401,10 @@ def show_recording_dialog(parent, app_service=None) -> None:
             status_var.set(t("recording.choose_retention"))
             return
         if not _confirm_recording(
-            dlg, save_history=should_save_history, save_audio=should_save_audio
+            dlg,
+            save_history=should_save_history,
+            save_audio=should_save_audio,
+            help_mode=help_mode,
         ):
             return
         total_sec = int(get_env_from_schema("RECORD_DURATION_SEC"))

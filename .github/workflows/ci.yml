@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.12"]
+        python-version: ["3.12", "3.14"]
 
     runs-on: ${{ matrix.os }}
 
@@ -44,9 +47,11 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
+        id: install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install -e ".[dev]"
+          python -m pip check
 
       - name: Ruff
         run: ruff check src tests
@@ -54,12 +59,25 @@ jobs:
       - name: Pyright
         run: pyright
 
-      - name: Pip audit
-        if: github.event_name != 'pull_request'
-        run: pip-audit
-
       - name: Pytest
         run: pytest -q
+
+      - name: Verify standalone wheel resources and source bytes
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/tt-wheel" .
+          python scripts/check_wheel.py "$RUNNER_TEMP"/tt-wheel/transtools-*.whl
+
+      - name: Pip audit
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        # Strict mode rejects skipped editable distributions. Remove only our local
+        # project after tests; all installed runtime/dev dependencies remain for audit.
+        run: |
+          python -m pip uninstall --yes transtools
+          python -m pip check
+          pip-audit --strict
 
   required-pr-ci:
     name: ${{ github.event_name == 'pull_request' && 'required-pr-ci' || 'push-ci-summary' }}

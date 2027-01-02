@@ -16,7 +16,12 @@ from uuid import uuid4
 from cryptography.fernet import Fernet, InvalidToken
 
 from core.active_profile_crypto import MAX_PLAINTEXT_BYTES
-from core.protected_state_store import ProfileKeyProtector, ProtectedSnapshot, ProtectedStateStore
+from core.protected_state_store import (
+    ProfileKeyProtector,
+    ProtectedSnapshot,
+    ProtectedStateStore,
+    _path_present,
+)
 from utils import DataStoreError
 
 _REQUIRED = ("patient_profile.json", "patient_history.json", ".voice_metrics.key")
@@ -30,7 +35,7 @@ _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
 
 
 def _exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink() or path.is_junction()
+    return _path_present(path)
 
 
 def _read_file(path: Path, limit: int) -> bytes:

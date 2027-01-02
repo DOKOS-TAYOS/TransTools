@@ -228,12 +228,15 @@ def test_main_menu_keeps_summary_toggle_inline_with_title() -> None:
     assert 'summary_toggle_btn.grid(column=1, row=0, sticky="e")' in source
 
 
-def test_main_menu_uses_taller_default_window_size() -> None:
-    """The main menu should start tall enough to avoid immediate vertical scrolling."""
+def test_main_menu_sizes_window_to_requested_content_height() -> None:
+    """Use the approved wider layout and measure its content before sizing the window."""
     source = Path("src/frontend/ui_main_menu.py").read_text(encoding="utf-8")
 
-    assert "menu.minsize(900, 660)" in source
-    assert "place_window_centered(menu, width=980, height=820)" in source
+    assert source.index("menu.update_idletasks()") < source.index(
+        "requested_height = main_frame.winfo_reqheight() + 24"
+    )
+    assert "menu.minsize(900, requested_height)" in source
+    assert "place_window_centered(menu, width=1140, height=requested_height)" in source
 
 
 def test_main_menu_hero_uses_panel_border_for_consistent_dark_chrome() -> None:
@@ -305,7 +308,7 @@ def test_build_menu_sections_groups_actions_by_priority() -> None:
         "menu.config",
         "menu.exit",
     )
-    assert tuple(section["columns"] for section in sections) == (2, 1, 2)
+    assert tuple(section["columns"] for section in sections) == (2, 2, 2)
 
 
 def test_main_menu_keeps_companion_entry_only_in_support_section() -> None:

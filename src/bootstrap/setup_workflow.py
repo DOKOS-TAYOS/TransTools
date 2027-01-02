@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import shutil
 import subprocess
 import sys
@@ -65,16 +67,26 @@ def _create_windows_shortcut(
     desktop_dir = Path.home() / "Desktop"
     shortcut_path = desktop_dir / "TransTools.lnk"
     run_script = paths.root_dir / "bin" / "run.bat"
+    # Transfer paths as data, never as PowerShell source literals.
+    path_data = {
+        "shortcut": str(shortcut_path),
+        "target": str(run_script),
+        "working_directory": str(paths.root_dir),
+    }
+    encoded_paths = base64.b64encode(json.dumps(path_data).encode("utf-8")).decode("ascii")
     powershell_command = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$Paths = [Text.Encoding]::UTF8.GetString("
+        f"[Convert]::FromBase64String('{encoded_paths}')) | ConvertFrom-Json; "
         "$WshShell = New-Object -ComObject WScript.Shell; "
-        f"$Shortcut = $WshShell.CreateShortcut('{shortcut_path.as_posix()}'); "
-        f"$Shortcut.TargetPath = '{run_script.as_posix()}'; "
-        f"$Shortcut.WorkingDirectory = '{paths.root_dir.as_posix()}'; "
+        "$Shortcut = $WshShell.CreateShortcut($Paths.shortcut); "
+        "$Shortcut.TargetPath = $Paths.target; "
+        "$Shortcut.WorkingDirectory = $Paths.working_directory; "
         "$Shortcut.Description = 'TransTools'; "
         "$Shortcut.Save()"
     )
     result = runner(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", powershell_command],
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", powershell_command],
         paths.root_dir,
     )
     if result.returncode != 0:

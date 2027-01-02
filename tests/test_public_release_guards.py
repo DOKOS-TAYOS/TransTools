@@ -56,7 +56,41 @@ def test_ci_workflow_runs_dependency_audit() -> None:
     workflow_text = _read_text(".github/workflows/ci.yml")
 
     assert "- name: Pip audit" in workflow_text
-    assert "run: pip-audit" in workflow_text
+    audit_step = workflow_text.split("- name: Pip audit", 1)[1].split("required-pr-ci:", 1)[0]
+    assert "python -m pip uninstall --yes transtools" in audit_step
+    assert "python -m pip check" in audit_step
+    assert "pip-audit --strict" in audit_step
+    assert "--skip-editable" not in audit_step
+    assert "--ignore-vuln" not in audit_step
+    assert audit_step.index("pip uninstall") < audit_step.index("pip-audit --strict")
+
+
+def test_runtime_manifests_are_equivalent_and_notice_files_are_declared() -> None:
+    """Prevent standalone installation and Store source requirements from drifting."""
+    project = tomllib.loads(_read_text("pyproject.toml"))["project"]
+    requirements = [
+        line.strip()
+        for line in _read_text("requirements.txt").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    declared = project["dependencies"]
+    assert sorted(requirements) == sorted(declared)
+    assert "pillow>=13.1.0" in declared
+    assert len(requirements) == len({_requirement_name(item).lower() for item in requirements})
+    assert project["license"] == "MIT"
+    assert set(project["license-files"]) == {"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"}
+    assert all((ROOT / path).is_file() for path in project["license-files"])
+
+
+def test_ci_checks_supported_and_maintained_runtimes() -> None:
+    """Keep the original compatibility runtime and test conventional CPython 3.14."""
+    workflow_text = _read_text(".github/workflows/ci.yml")
+    assert 'python-version: ["3.12", "3.14"]' in workflow_text
+    assert "python -m pip check" in workflow_text
+    assert workflow_text.index("- name: Pytest") < workflow_text.index("- name: Pip audit")
+    assert "continue-on-error" not in workflow_text
+    assert "branches: [main]" in workflow_text
+    assert "workflow_dispatch:" in workflow_text
 
 
 def test_dev_dependencies_include_security_auditor() -> None:
@@ -104,3 +138,21 @@ def test_reviewed_helpers_keep_explicit_type_annotations() -> None:
     assert _annotation_text(build_event_tab.returns) == "Callable[[], None]"
 
     assert _annotation_text(build_fernet.returns) == "FernetProtocol"
+
+
+def test_release_version_matches_app_docs_and_citation() -> None:
+    """Keep the displayed, packaged, documented, and cited versions in sync."""
+    version = tomllib.loads(_read_text("pyproject.toml"))["project"]["version"]
+    constants = _parse_module("src/config/constants.py")
+    docs = _parse_module("docs/conf.py")
+    for module, name in ((constants, "__version__"), (docs, "release")):
+        matches = [
+            node.value
+            for node in module.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+        ]
+        assert len(matches) == 1
+        assert ast.literal_eval(matches[0]) == version
+    assert f"version: {version}" in _read_text("CITATION.cff").splitlines()
+    assert f"## [{version}]" in _read_text("CHANGELOG.md")

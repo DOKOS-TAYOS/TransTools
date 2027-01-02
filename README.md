@@ -4,7 +4,7 @@ TransTools es una aplicacion de escritorio hecha con Python y Tkinter para lleva
 
 La idea del proyecto es sencilla: que una persona pueda guardar informacion util para su proceso sin depender de una cuenta online, sin subir audios a servicios externos y sin tener que repartirse entre varias herramientas pequenas.
 
-> **Estado del proyecto.** La version 0.2.2 es la ultima version publicada. El repositorio se ha reabierto para preparar una edicion de Microsoft Store y mejorar la privacidad local.
+> **Estado del proyecto.** La version 0.3.0 se esta preparando; la ultima version publicada sigue siendo 0.2.2. La edicion de Microsoft Store se prepara por separado de la instalacion convencional.
 
 ## Que es hoy la aplicacion
 
@@ -51,6 +51,13 @@ Salvo la grabacion de voz, los demas registros trabajan con la fecha que elijas 
 - Cifra localmente las metricas sensibles de tono; el resto del perfil activo no esta cifrado integramente.
 - Si solo se conserva el WAV, no se crea una entrada de historial y se muestra la ruta del archivo al terminar. Las grabaciones permanecen en la carpeta local de audio.
 
+**Edicion Microsoft Store:** el punto de entrada protegido analiza las propiedades acusticas
+de la voz (F0, variabilidad, rango y energia), sin estimar emociones ni mostrar los antiguos
+indicadores automaticos en los resúmenes o informes. Los registros anteriores se conservan
+en el perfil y las copias completas; no son mediciones emocionales validadas. El bienestar
+autorreportado y la grabacion opcional se mantienen. Esta restriccion no cambia la
+funcionalidad de la version convencional iniciada desde los lanzadores de desarrollo.
+
 Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajuste de audio solo preselecciona la opcion de conservar el WAV, sin omitir la confirmacion.
 
 #### Registro de medicacion
@@ -62,7 +69,7 @@ Importante: cuando se guardan metricas, se registran para el dia de hoy. El ajus
 - proxima fecha opcional
 - check-in de bienestar opcional en el mismo guardado
 
-Ademas, al arrancar la app puede avisar si una toma toca hoy o si ya hay tomas atrasadas.
+Ademas, al arrancar la app puede avisar de fechas programadas sin una toma registrada. Los avisos se basan en tu calendario y tus registros; no son instrucciones sobre como tomar medicacion.
 
 #### Otros registros
 
@@ -187,7 +194,7 @@ Si vienes de una version antigua que guardaba en `output/` dentro del proyecto, 
 
 ## Instalacion y arranque
 
-Ultima version publicada **0.2.2**. Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores.
+Version de esta rama: **0.3.0** (candidata). Requisitos Git, Python 3.12 o superior y Tkinter. El proyecto usa `.venv` para setup y los lanzadores. Para una instalacion nueva, se prefiere CPython 3.14 convencional si esta disponible; los scripts conservan alternativas compatibles y reutilizan una `.venv` existente sin migrarla automaticamente. CI comprueba 3.12 y 3.14 en Windows y Linux; el resultado de CI no sustituye la validacion nativa de Store.
 
 ### Windows PowerShell
 
@@ -236,13 +243,14 @@ La ruta impresa debe ser la carpeta de prueba elegida. Tras guardar un registro 
 El arranque habitual (legacy) carga explícitamente `.env` con prioridad sobre las variables del proceso. Importar módulos no carga el archivo; los comandos de diagnóstico anteriores lo hacen explícitamente. Por eso se configura la ruta en el archivo antes de arrancar. No abras perfiles ni claves reales para esta prueba.
 
 ### Comprobaciones de desarrollo
-Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`.
+Si vas a trabajar sobre el codigo del repo, puedes dejar la misma caja de herramientas que usa CI dentro de tu `.venv`. Los requisitos de ejecucion de `requirements.txt` deben coincidir con `project.dependencies` en `pyproject.toml`; CI comprueba esa paridad. La distribucion de Store tiene su propio conjunto de versiones y hashes revisados, no el entorno de desarrollo.
 
 #### Windows (PowerShell)
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+python -m pip check
 ruff check .
 pip-audit
 pyright
@@ -254,6 +262,7 @@ pytest -q
 ```bash
 source .venv/bin/activate
 pip install -e ".[dev]"
+python -m pip check
 ruff check .
 pip-audit
 pyright

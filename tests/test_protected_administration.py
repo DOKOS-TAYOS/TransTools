@@ -6,6 +6,7 @@ import json
 import wave
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -276,11 +277,16 @@ def test_failed_admin_is_terminal_without_new_tk_dialog(
         run=lambda *_: pytest.fail("Unexpected service"), administer=fail,
     ) is LaunchOutcome.ADMIN_FAILED
     monkeypatch.setattr(store_main, "_windows_paths", lambda: paths)
-    monkeypatch.setattr(store_main, "launch_store", lambda *_, **__: LaunchOutcome.ADMIN_FAILED)
-    monkeypatch.setattr(
-        "tkinter.messagebox.showerror", lambda *_: pytest.fail("Unexpected Tk callback loop"),
-    )
+    consent = Mock(return_value=True)
+    failed_launch = Mock(return_value=LaunchOutcome.ADMIN_FAILED)
+    unexpected_dialog = Mock()
+    monkeypatch.setattr(store_main, "_confirm", consent)
+    monkeypatch.setattr(store_main, "launch_store", failed_launch)
+    monkeypatch.setattr("tkinter.messagebox.showerror", unexpected_dialog)
     assert store_main.main() == 1
+    consent.assert_called_once_with("sensitive-data", None)
+    failed_launch.assert_called_once()
+    unexpected_dialog.assert_not_called()
 
 
 def test_selected_orphan_recovery_is_explicit_and_never_invents_history(tmp_path: Path) -> None:
