@@ -75,6 +75,7 @@ def test_runtime_manifests_are_equivalent_and_notice_files_are_declared() -> Non
     ]
     declared = project["dependencies"]
     assert sorted(requirements) == sorted(declared)
+    assert "pillow>=13.1.0" in declared
     assert len(requirements) == len({_requirement_name(item).lower() for item in requirements})
     assert project["license"] == "MIT"
     assert set(project["license-files"]) == {"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"}

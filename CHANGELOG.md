@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - Pending release
 
+### Security
+
+- Require Pillow 13.1.0 or newer (CVE-2026-137940), with matching runtime manifests.
+
 ### Added
 
 - Password-protected portable full-profile backups with authenticated encryption and fixed scrypt parameters, masked password confirmation, authenticated restore and explicit legacy-folder import. Local active profile encryption remains a separate requirement.
